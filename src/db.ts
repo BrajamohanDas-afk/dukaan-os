@@ -316,6 +316,16 @@ export function getUdhaar(db: DatabaseSync, customer?: string): UdhaarResult {
   return { totalPaise: balance, rows: [{ name, balance_paise: balance }] };
 }
 
+export function catalogTotal(db: DatabaseSync, items: ItemInput[]): number | null {
+  let total = 0;
+  for (const item of items) {
+    const row = findItem(db, item.name);
+    if (!row || row.price_paise <= 0) return null;
+    total += item.qty * row.price_paise;
+  }
+  return Math.round(total);
+}
+
 export function getStock(db: DatabaseSync, item?: string): StockRow[] {
   if (item === undefined) {
     return ledgerSnapshot(db).stock;

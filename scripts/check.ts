@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { addCreditEntry, getStock, getUdhaar, openDb, recordPayment, seedIfEmpty } from "../src/db.ts";
+import { addCreditEntry, catalogTotal, getStock, getUdhaar, openDb, recordPayment, seedIfEmpty } from "../src/db.ts";
 
 const db = openDb(":memory:");
 seedIfEmpty(db);
@@ -19,6 +19,9 @@ assert.equal(getStock(db, "आटा").find((row) => row.name === "Flour")?.qty,
 
 const payment = recordPayment(db, "रमेश", 5000, "test");
 assert.equal(payment.balancePaise, 13000);
+
+assert.equal(catalogTotal(db, [{ name: "आटा", qty: 2, unit: "kg" }]), 8400);
+assert.equal(catalogTotal(db, [{ name: "mystery", qty: 1, unit: "kg" }]), null);
 
 const udhaar = getUdhaar(db);
 assert.equal(udhaar.totalPaise, 13000);

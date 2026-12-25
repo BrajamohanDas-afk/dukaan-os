@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { addCreditEntry, getStock, getUdhaar, recordPayment, type ItemInput } from "./db.ts";
+import { addCreditEntry, catalogTotal, getStock, getUdhaar, recordPayment, type ItemInput } from "./db.ts";
 
 const SARVAM_BASE = "https://api.sarvam.ai";
 const CHAT_MODEL = "sarvam-105b-conversations";
@@ -10,10 +10,11 @@ const TTS_LANGUAGE = "en-IN";
 export const FALLBACK_CONFIRMATION = "Sorry, I did not catch that. Please say it again.";
 
 const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call exactly one tool:
-- Sale, usually on udhaar/khata -> add_credit_entry. items: name as spoken, qty, unit. total_paise = rupees * 100, paid_paise = cash paid now (0 if none).
+- Sale, usually on udhaar/khata -> add_credit_entry. items: name as spoken, qty, unit. total_paise = rupees * 100, paid_paise = cash paid now (0 if none). If no price was spoken, omit total_paise and paid_paise; the server prices items from the catalog.
 - Customer repaying udhaar -> record_payment.
 - Asking how much udhaar is pending -> get_udhaar.
 - Asking about stock -> get_stock.
+A bare item with a quantity and no verb or question is not a sale; call no tool.
 If the utterance is unclear or unrelated to khata or stock, call no tool.`;
 
 const TOOLS = [
@@ -38,10 +39,10 @@ const TOOLS = [
               required: ["name", "qty", "unit"],
             },
           },
-          total_paise: { type: "integer", description: "Total amount in paise, e.g. Rs 180 -> 18000" },
-          paid_paise: { type: "integer", description: "Cash paid now in paise; 0 if fully on credit" },
+          total_paise: { type: "integer", description: "Total amount in paise, e.g. Rs 180 -> 18000. Omit if the price was not spoken." },
+          paid_paise: { type: "integer", description: "Cash paid now in paise; 0 if fully on credit. Omit if the price was not spoken." },
         },
-        required: ["customer", "items", "total_paise", "paid_paise"],
+        required: ["customer", "items"],
       },
     },
   },
@@ -173,8 +174,13 @@ function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript:
       case "add_credit_entry": {
         const customer = asString(args.customer, "customer");
         const items = asItems(args.items);
-        const totalPaise = asPaise(args.total_paise, "total_paise");
-        const paidPaise = asPaise(args.paid_paise, "paid_paise");
+        let totalPaise = args.total_paise === undefined || args.total_paise === null ? 0 : asPaise(args.total_paise, "total_paise");
+        if (totalPaise === 0) {
+          const priced = catalogTotal(db, items);
+          if (priced !== null) totalPaise = priced;
+        }
+        if (totalPaise <= 0) throw new Error("price_missing");
+        const paidPaise = args.paid_paise === undefined || args.paid_paise === null ? 0 : asPaise(args.paid_paise, "paid_paise");
         if (paidPaise > totalPaise) throw new Error("paid_paise exceeds total_paise");
         const result = addCreditEntry(db, { customer, items, totalPaise, paidPaise, rawUtterance: transcript });
         if (totalPaise - paidPaise > 0) {
@@ -213,8 +219,9 @@ function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript:
         return FALLBACK_CONFIRMATION;
     }
   } catch (error) {
-    console.error("tool_failed", rawName, error instanceof Error ? error.message : String(error), rawArgs);
-    return FALLBACK_CONFIRMATION;
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("tool_failed", rawName, message, rawArgs);
+    return message === "price_missing" ? "I did not hear the price. Please say it again with the amount." : FALLBACK_CONFIRMATION;
   }
 }
 
