@@ -233,11 +233,23 @@ function findOrCreateCustomer(db: DatabaseSync, name: string): CustomerRow {
 function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
   const n = normName(name);
   if (n === "") return undefined;
-  const target = normName(ITEM_ALIASES[n] ?? name);
-  const exact = db.prepare("SELECT * FROM items WHERE name_norm = ?").get(target) as ItemRow | undefined;
-  if (exact) return exact;
   const all = db.prepare("SELECT * FROM items").all() as unknown as ItemRow[];
-  return all.find((row) => row.name_norm.includes(target) || target.includes(row.name_norm));
+  const alias = ITEM_ALIASES[n];
+  const candidates: string[] = [normName(alias ?? name), n];
+  if (alias !== undefined) {
+    for (const [key, value] of Object.entries(ITEM_ALIASES)) {
+      if (value === alias && !candidates.includes(normName(key))) candidates.push(normName(key));
+    }
+  }
+  for (const target of candidates) {
+    const exact = all.find((row) => row.name_norm === target);
+    if (exact) return exact;
+  }
+  for (const target of candidates) {
+    const partial = all.find((row) => row.name_norm.includes(target) || target.includes(row.name_norm));
+    if (partial) return partial;
+  }
+  return undefined;
 }
 
 function resolveItem(db: DatabaseSync, name: string, unit: string): ItemRow {

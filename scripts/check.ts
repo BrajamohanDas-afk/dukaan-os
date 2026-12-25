@@ -36,5 +36,20 @@ const partial = addCreditEntry(db, {
 });
 assert.equal(partial.balancePaise, 6000);
 
+const legacy = openDb(":memory:");
+legacy
+  .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES ('आटा', 'आटा', 'kg', 4200, 20)")
+  .run();
+const legacySale = addCreditEntry(legacy, {
+  customer: "राजेश",
+  items: [{ name: "आटा", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+assert.equal(legacySale.balancePaise, 4200);
+assert.equal(getStock(legacy, "aata")[0]?.qty, 19);
+legacy.close();
+
 console.log("ledger check ok");
 db.close();
