@@ -86,7 +86,7 @@ export function ledgerSnapshot(db: DatabaseSync): LedgerSnapshot {
   const customers = db
     .prepare(
       `SELECT c.name AS name,
-              COALESCE(SUM(CASE WHEN e.kind = 'credit' THEN e.amount_paise
+              COALESCE(SUM(CASE WHEN e.kind = 'credit' THEN e.amount_paise - e.paid_paise
                                 WHEN e.kind = 'payment' THEN -e.amount_paise
                                 ELSE 0 END), 0) AS balance_paise
          FROM customers c
@@ -121,4 +121,199 @@ export function ledgerSnapshot(db: DatabaseSync): LedgerSnapshot {
     .all() as unknown as RecentEntry[];
 
   return { customers, stock, entries };
+}
+
+const ITEM_ALIASES: Record<string, string> = {
+  aata: "आटा",
+  atta: "आटा",
+  flour: "आटा",
+  tel: "तेल",
+  oil: "तेल",
+  cheeni: "चीनी",
+  chini: "चीनी",
+  sugar: "चीनी",
+  chai: "चाय पत्ती",
+  "chai patti": "चाय पत्ती",
+  tea: "चाय पत्ती",
+  dal: "दाल",
+  daal: "दाल",
+  chawal: "चावल",
+  rice: "चावल",
+};
+
+const SEED_ITEMS: { name: string; unit: string; pricePaise: number; qty: number }[] = [
+  { name: "आटा", unit: "kg", pricePaise: 4200, qty: 20 },
+  { name: "तेल", unit: "litre", pricePaise: 14000, qty: 12 },
+  { name: "चीनी", unit: "kg", pricePaise: 4500, qty: 15 },
+  { name: "चाय पत्ती", unit: "pack", pricePaise: 15000, qty: 10 },
+  { name: "दाल", unit: "kg", pricePaise: 12000, qty: 10 },
+  { name: "चावल", unit: "kg", pricePaise: 5500, qty: 25 },
+];
+
+export interface ItemInput {
+  name: string;
+  qty: number;
+  unit: string;
+}
+
+export interface CreditEntryInput {
+  customer: string;
+  items: ItemInput[];
+  totalPaise: number;
+  paidPaise: number;
+  rawUtterance: string;
+}
+
+export interface CreditEntryResult {
+  entryId: number;
+  customer: string;
+  totalPaise: number;
+  paidPaise: number;
+  balancePaise: number;
+}
+
+export interface PaymentResult {
+  entryId: number;
+  customer: string;
+  amountPaise: number;
+  balancePaise: number;
+}
+
+export interface UdhaarResult {
+  totalPaise: number;
+  rows: LedgerCustomer[];
+}
+
+interface CustomerRow {
+  id: number;
+  name: string;
+}
+
+interface ItemRow {
+  id: number;
+  name: string;
+  name_norm: string;
+  unit: string;
+  price_paise: number;
+  stock_qty: number;
+}
+
+function normName(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+export function seedIfEmpty(db: DatabaseSync): void {
+  const count = db.prepare("SELECT COUNT(*) AS n FROM items").get() as { n: number };
+  if (count.n > 0) return;
+  const insert = db.prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, ?, ?)");
+  for (const item of SEED_ITEMS) {
+    insert.run(item.name, normName(item.name), item.unit, item.pricePaise, item.qty);
+  }
+}
+
+function findCustomer(db: DatabaseSync, name: string): CustomerRow | undefined {
+  return db.prepare("SELECT id, name FROM customers WHERE name_norm = ?").get(normName(name)) as CustomerRow | undefined;
+}
+
+function findOrCreateCustomer(db: DatabaseSync, name: string): CustomerRow {
+  const found = findCustomer(db, name);
+  if (found) return found;
+  const clean = name.trim();
+  const info = db.prepare("INSERT INTO customers (name, name_norm) VALUES (?, ?)").run(clean, normName(clean));
+  return { id: Number(info.lastInsertRowid), name: clean };
+}
+
+function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
+  const n = normName(name);
+  if (n === "") return undefined;
+  const target = normName(ITEM_ALIASES[n] ?? name);
+  const exact = db.prepare("SELECT * FROM items WHERE name_norm = ?").get(target) as ItemRow | undefined;
+  if (exact) return exact;
+  const all = db.prepare("SELECT * FROM items").all() as unknown as ItemRow[];
+  return all.find((row) => row.name_norm.includes(target) || target.includes(row.name_norm));
+}
+
+function resolveItem(db: DatabaseSync, name: string, unit: string): ItemRow {
+  const found = findItem(db, name);
+  if (found) return found;
+  const clean = name.trim();
+  const info = db
+    .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, 0, 0)")
+    .run(clean, normName(clean), unit);
+  return { id: Number(info.lastInsertRowid), name: clean, name_norm: normName(clean), unit, price_paise: 0, stock_qty: 0 };
+}
+
+function customerBalance(db: DatabaseSync, customerId: number): number {
+  const row = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN kind = 'credit' THEN amount_paise - paid_paise
+                                WHEN kind = 'payment' THEN -amount_paise
+                                ELSE 0 END), 0) AS balance_paise
+         FROM entries WHERE customer_id = ? AND status = 'active'`,
+    )
+    .get(customerId) as { balance_paise: number };
+  return row.balance_paise;
+}
+
+export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): CreditEntryResult {
+  db.exec("BEGIN");
+  try {
+    const customer = findOrCreateCustomer(db, input.customer);
+    const kind = input.totalPaise - input.paidPaise > 0 ? "credit" : "cash_sale";
+    const info = db
+      .prepare("INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance) VALUES (?, ?, ?, ?, ?)")
+      .run(customer.id, kind, input.totalPaise, input.paidPaise, input.rawUtterance);
+    const entryId = Number(info.lastInsertRowid);
+    for (const item of input.items) {
+      const row = resolveItem(db, item.name, item.unit);
+      db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(entryId, row.id, item.qty, item.unit);
+      db.prepare("UPDATE items SET stock_qty = stock_qty - ? WHERE id = ?").run(item.qty, row.id);
+    }
+    db.exec("COMMIT");
+    return {
+      entryId,
+      customer: customer.name,
+      totalPaise: input.totalPaise,
+      paidPaise: input.paidPaise,
+      balancePaise: customerBalance(db, customer.id),
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function recordPayment(db: DatabaseSync, customerName: string, amountPaise: number, rawUtterance: string): PaymentResult {
+  db.exec("BEGIN");
+  try {
+    const customer = findOrCreateCustomer(db, customerName);
+    const info = db
+      .prepare("INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance) VALUES (?, 'payment', ?, 0, ?)")
+      .run(customer.id, amountPaise, rawUtterance);
+    db.exec("COMMIT");
+    return { entryId: Number(info.lastInsertRowid), customer: customer.name, amountPaise, balancePaise: customerBalance(db, customer.id) };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function getUdhaar(db: DatabaseSync, customer?: string): UdhaarResult {
+  const rows = ledgerSnapshot(db).customers;
+  if (customer === undefined) {
+    return { totalPaise: rows.reduce((sum, row) => sum + row.balance_paise, 0), rows };
+  }
+  const match = findCustomer(db, customer);
+  const name = match?.name ?? customer.trim();
+  const balance = match ? customerBalance(db, match.id) : 0;
+  return { totalPaise: balance, rows: [{ name, balance_paise: balance }] };
+}
+
+export function getStock(db: DatabaseSync, item?: string): StockRow[] {
+  if (item === undefined) {
+    return ledgerSnapshot(db).stock;
+  }
+  const row = findItem(db, item);
+  if (!row) return [];
+  return [{ name: row.name, unit: row.unit, qty: row.stock_qty, price_paise: row.price_paise }];
 }

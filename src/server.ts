@@ -1,10 +1,12 @@
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve, sep } from "node:path";
-import { DB_PATH, ledgerSnapshot, openDb } from "./db.ts";
+import { handleUtterance } from "./agent.ts";
+import { DB_PATH, ledgerSnapshot, openDb, seedIfEmpty } from "./db.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dirname, "..", "public");
 const PORT = Number(process.env.PORT ?? "3000");
+const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -29,6 +31,20 @@ function sendJson(res: ServerResponse, data: unknown, status: number): void {
 }
 
 const db = openDb(DB_PATH);
+seedIfEmpty(db);
+const API_KEY = process.env.SARVAM_API_KEY ?? "";
+
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    if (size > maxBytes) throw new Error(`body exceeds ${maxBytes} bytes`);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
 
 const server = createServer(async (req, res) => {
   let url: URL;
@@ -45,6 +61,24 @@ const server = createServer(async (req, res) => {
   }
   if (url.pathname === "/api/ledger") {
     sendJson(res, ledgerSnapshot(db), 200);
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/voice") {
+    if (API_KEY === "") {
+      sendJson(res, { error: "missing_key", message: "SARVAM_API_KEY is not set" }, 500);
+      return;
+    }
+    try {
+      const audio = await readBody(req, MAX_AUDIO_BYTES);
+      if (audio.length === 0) {
+        sendJson(res, { error: "empty_audio" }, 400);
+        return;
+      }
+      const result = await handleUtterance(db, API_KEY, audio);
+      sendJson(res, result, 200);
+    } catch (error) {
+      sendJson(res, { error: "voice_failed", message: error instanceof Error ? error.message : String(error) }, 500);
+    }
     return;
   }
 

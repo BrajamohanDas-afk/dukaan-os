@@ -16,8 +16,12 @@
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
   section { background: var(--card); border: 2px solid var(--ink); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
   h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--mute); margin: 0; }
-  .transcript { flex: 1; border: 1px dashed var(--line); border-radius: 8px; padding: 14px; color: var(--mute); font-size: 14px; min-height: 200px; }
-  .foot { font-size: 12.5px; color: var(--mute); }
+  .transcript { flex: 1; border: 1px dashed var(--line); border-radius: 8px; padding: 14px; color: var(--mute); font-size: 14px; min-height: 120px; }
+  .confirm { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-height: 44px; font-size: 16px; }
+  .confirm:empty { display: none; }
+  .foot { font-size: 12.5px; color: var(--mute); margin: 0; }
+  #talk { padding: 14px 18px; font-size: 16px; font-weight: 600; border-radius: 10px; border: 2px solid var(--ink); background: var(--ink); color: #fff; cursor: pointer; touch-action: none; user-select: none; }
+  #talk.on { background: var(--warn); border-color: var(--warn); }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   th { text-align: left; color: var(--mute); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
   td { padding: 7px 8px; border-bottom: 1px solid var(--line); }
@@ -33,13 +37,15 @@
 <header>
   <h1>Dukaan-OS</h1>
   <span class="hi">दुकान-ओएस · बोलकर खाता</span>
-  <span class="badge">Day 1 · scaffold</span>
+  <span class="badge">Day 1 · voice loop</span>
 </header>
 <main>
   <section aria-label="Voice input">
     <h2>Voice</h2>
-    <div class="transcript" id="transcript">अभी कोई बात नहीं… mic pipeline is next: hold to talk → Sarvam speech-to-text → Sarvam chat tools → Sarvam voice confirmation.</div>
-    <p class="foot">Split screen will show: live transcript (left) · ledger, stock and balances straight from SQLite (right).</p>
+    <button id="talk" type="button">बोलने के लिए दबाकर रखें</button>
+    <div class="transcript" id="transcript" aria-live="polite">दबाकर रखिए, बोलिए, छोड़िए।</div>
+    <div class="confirm" id="confirm" aria-live="polite"></div>
+    <p class="foot" id="meta"></p>
   </section>
   <section aria-label="Ledger">
     <h2>Udhaar khata</h2>
@@ -51,8 +57,14 @@
   </section>
 </main>
 <script>
+  const $ = (id) => document.getElementById(id);
+  const SAMPLE_RATE = 16000;
+  const IDLE_LABEL = "बोलने के लिए दबाकर रखें";
+
   const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
-  const rupees = (paise) => "₹" + inr.format(Math.round(paise / 100));
+  function rupees(paise) {
+    return "₹" + inr.format(Math.round(paise / 100));
+  }
 
   function table(headers, rows, emptyText) {
     if (rows.length === 0) return `<div class="empty">${emptyText}</div>`;
@@ -66,17 +78,17 @@
       const res = await fetch("/api/ledger", { cache: "no-store" });
       if (!res.ok) throw new Error("ledger " + res.status);
       const s = await res.json();
-      document.getElementById("customers").innerHTML = table(
+      $("customers").innerHTML = table(
         [{ label: "Customer" }, { label: "Baaki", num: true }],
         s.customers.map((c) => [{ text: c.name }, { text: rupees(c.balance_paise), num: true, cls: "bal" }]),
         "No customers yet — speak a sale to add one."
       );
-      document.getElementById("stock").innerHTML = table(
+      $("stock").innerHTML = table(
         [{ label: "Item" }, { label: "Qty", num: true }, { label: "Unit" }, { label: "Price", num: true }],
         s.stock.map((i) => [{ text: i.name }, { text: String(i.qty), num: true }, { text: i.unit }, { text: rupees(i.price_paise), num: true }]),
         "Stock table is empty."
       );
-      document.getElementById("entries").innerHTML = table(
+      $("entries").innerHTML = table(
         [{ label: "#" }, { label: "Customer" }, { label: "Type" }, { label: "Amount", num: true }, { label: "Paid", num: true }],
         s.entries.map((e) => [{ text: String(e.id) }, { text: e.customer ?? "—" }, { text: `<span class="tag kind-${e.kind}">${e.kind}</span>${e.status === "corrected" ? ' <span class="tag">corrected</span>' : ""}` }, { text: rupees(e.amount_paise), num: true }, { text: rupees(e.paid_paise), num: true }]),
         "No entries yet."
@@ -86,8 +98,97 @@
     }
   }
 
+  function encodeWav(chunks) {
+    let total = 0;
+    for (const c of chunks) total += c.length;
+    const buffer = new ArrayBuffer(44 + total * 2);
+    const view = new DataView(buffer);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, "RIFF"); view.setUint32(4, 36 + total * 2, true); writeStr(8, "WAVE"); writeStr(12, "fmt ");
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, SAMPLE_RATE, true); view.setUint32(28, SAMPLE_RATE * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true); writeStr(36, "data"); view.setUint32(40, total * 2, true);
+    let off = 44;
+    for (const c of chunks) {
+      for (let i = 0; i < c.length; i++) {
+        const s = Math.max(-1, Math.min(1, c[i]));
+        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        off += 2;
+      }
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  let rec = null;
+  let held = false;
+
+  async function startTalk() {
+    if (rec) return;
+    $("talk").classList.add("on");
+    $("talk").textContent = "सुन रहा हूँ… छोड़िए";
+    $("transcript").textContent = "सुन रहा हूँ…";
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
+      await ctx.resume();
+      const source = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const chunks = [];
+      proc.onaudioprocess = (e) => { chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+      source.connect(proc);
+      proc.connect(ctx.destination);
+      rec = { ctx, stream, proc, chunks };
+      if (!held) stopTalk();
+    } catch (err) {
+      $("transcript").textContent = "Mic नहीं मिला: " + err.message;
+      $("talk").classList.remove("on");
+      $("talk").textContent = IDLE_LABEL;
+    }
+  }
+
+  async function stopTalk() {
+    if (!rec) return;
+    const { ctx, stream, proc, chunks } = rec;
+    rec = null;
+    proc.disconnect();
+    ctx.close();
+    for (const track of stream.getTracks()) track.stop();
+    $("talk").classList.remove("on");
+    $("talk").textContent = IDLE_LABEL;
+    const blob = encodeWav(chunks);
+    if (blob.size <= 44) {
+      $("transcript").textContent = "कुछ सुनाई नहीं दिया।";
+      return;
+    }
+    $("transcript").textContent = "सोच रहा हूँ…";
+    try {
+      const res = await fetch("/api/voice", { method: "POST", headers: { "content-type": "audio/wav" }, body: blob });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || data.error || "HTTP " + res.status);
+      $("transcript").textContent = data.transcript || "(खाली)";
+      $("confirm").textContent = data.confirmation || "";
+      const t = data.timings || {};
+      $("meta").textContent = `STT ${t.stt_ms} ms · chat ${t.chat_ms} ms · DB ${t.db_ms} ms · TTS ${t.tts_ms} ms` + (data.tool ? ` · ${data.tool.name}` : "");
+      if (data.audio_base64) new Audio("data:audio/wav;base64," + data.audio_base64).play().catch(() => {});
+      refresh();
+    } catch (err) {
+      $("transcript").textContent = "गलती: " + err.message;
+    }
+  }
+
+  const talk = $("talk");
+  talk.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    held = true;
+    talk.setPointerCapture(e.pointerId);
+    startTalk();
+  });
+  talk.addEventListener("pointerup", () => { held = false; stopTalk(); });
+  talk.addEventListener("pointercancel", () => { held = false; stopTalk(); });
+  talk.addEventListener("contextmenu", (e) => e.preventDefault());
+
   refresh();
-  setInterval(refresh, 2000);
+  setInterval(refresh, 2500);
 </script>
 </body>
 </html>
