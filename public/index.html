@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Dukaan-OS · Voice Udhaar Ledger</title>
+<style>
+  :root { color-scheme: light; --bg: #f6f4ef; --card: #ffffff; --ink: #1c1c1c; --mute: #6b6b6b; --line: #e4e0d8; --accent: #1f6f4a; --warn: #b45309; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 22px; background: var(--card); border-bottom: 2px solid var(--ink); }
+  header h1 { margin: 0; font-size: 19px; letter-spacing: -0.01em; }
+  header .hi { color: var(--mute); font-size: 14px; }
+  header .badge { margin-left: auto; font-size: 12px; padding: 3px 10px; border: 1px solid var(--ink); border-radius: 999px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 18px; padding: 18px 22px; min-height: calc(100vh - 56px); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--card); border: 2px solid var(--ink); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--mute); margin: 0; }
+  .transcript { flex: 1; border: 1px dashed var(--line); border-radius: 8px; padding: 14px; color: var(--mute); font-size: 14px; min-height: 200px; }
+  .foot { font-size: 12.5px; color: var(--mute); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; color: var(--mute); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--mute); padding: 10px 8px; }
+  .bal { font-weight: 600; color: var(--accent); }
+  .tag { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); }
+  .kind-credit { color: var(--warn); }
+  .kind-payment { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Dukaan-OS</h1>
+  <span class="hi">दुकान-ओएस · बोलकर खाता</span>
+  <span class="badge">Day 1 · scaffold</span>
+</header>
+<main>
+  <section aria-label="Voice input">
+    <h2>Voice</h2>
+    <div class="transcript" id="transcript">अभी कोई बात नहीं… mic pipeline is next: hold to talk → Sarvam speech-to-text → Sarvam chat tools → Sarvam voice confirmation.</div>
+    <p class="foot">Split screen will show: live transcript (left) · ledger, stock and balances straight from SQLite (right).</p>
+  </section>
+  <section aria-label="Ledger">
+    <h2>Udhaar khata</h2>
+    <div id="customers"></div>
+    <h2>Stock</h2>
+    <div id="stock"></div>
+    <h2>Recent entries</h2>
+    <div id="entries"></div>
+  </section>
+</main>
+<script>
+  const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
+  const rupees = (paise) => "₹" + inr.format(Math.round(paise / 100));
+
+  function table(headers, rows, emptyText) {
+    if (rows.length === 0) return `<div class="empty">${emptyText}</div>`;
+    const head = headers.map((h) => `<th class="${h.num ? "num" : ""}">${h.label}</th>`).join("");
+    const body = rows.map((r) => "<tr>" + r.map((c) => `<td class="${c.num ? "num" : ""} ${c.cls ?? ""}">${c.text}</td>`).join("") + "</tr>").join("");
+    return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  }
+
+  async function refresh() {
+    try {
+      const res = await fetch("/api/ledger", { cache: "no-store" });
+      if (!res.ok) throw new Error("ledger " + res.status);
+      const s = await res.json();
+      document.getElementById("customers").innerHTML = table(
+        [{ label: "Customer" }, { label: "Baaki", num: true }],
+        s.customers.map((c) => [{ text: c.name }, { text: rupees(c.balance_paise), num: true, cls: "bal" }]),
+        "No customers yet — speak a sale to add one."
+      );
+      document.getElementById("stock").innerHTML = table(
+        [{ label: "Item" }, { label: "Qty", num: true }, { label: "Unit" }, { label: "Price", num: true }],
+        s.stock.map((i) => [{ text: i.name }, { text: String(i.qty), num: true }, { text: i.unit }, { text: rupees(i.price_paise), num: true }]),
+        "Stock table is empty."
+      );
+      document.getElementById("entries").innerHTML = table(
+        [{ label: "#" }, { label: "Customer" }, { label: "Type" }, { label: "Amount", num: true }, { label: "Paid", num: true }],
+        s.entries.map((e) => [{ text: String(e.id) }, { text: e.customer ?? "—" }, { text: `<span class="tag kind-${e.kind}">${e.kind}</span>${e.status === "corrected" ? ' <span class="tag">corrected</span>' : ""}` }, { text: rupees(e.amount_paise), num: true }, { text: rupees(e.paid_paise), num: true }]),
+        "No entries yet."
+      );
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 2000);
+</script>
+</body>
+</html>
