@@ -36,14 +36,14 @@
 <body>
 <header>
   <h1>Dukaan-OS</h1>
-  <span class="hi">दुकान-ओएस · बोलकर खाता</span>
+  <span class="hi">Speak your khata</span>
   <span class="badge">Day 1 · voice loop</span>
 </header>
 <main>
   <section aria-label="Voice input">
     <h2>Voice</h2>
-    <button id="talk" type="button">बोलने के लिए दबाकर रखें</button>
-    <div class="transcript" id="transcript" aria-live="polite">दबाकर रखिए, बोलिए, छोड़िए।</div>
+    <button id="talk" type="button">Hold to talk</button>
+    <div class="transcript" id="transcript" aria-live="polite">Hold the button, speak, then release.</div>
     <div class="confirm" id="confirm" aria-live="polite"></div>
     <p class="foot" id="meta"></p>
   </section>
@@ -59,7 +59,7 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const SAMPLE_RATE = 16000;
-  const IDLE_LABEL = "बोलने के लिए दबाकर रखें";
+  const IDLE_LABEL = "Hold to talk";
 
   const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
   function rupees(paise) {
@@ -79,7 +79,7 @@
       if (!res.ok) throw new Error("ledger " + res.status);
       const s = await res.json();
       $("customers").innerHTML = table(
-        [{ label: "Customer" }, { label: "Baaki", num: true }],
+        [{ label: "Customer" }, { label: "Pending", num: true }],
         s.customers.map((c) => [{ text: c.name }, { text: rupees(c.balance_paise), num: true, cls: "bal" }]),
         "No customers yet — speak a sale to add one."
       );
@@ -125,8 +125,8 @@
   async function startTalk() {
     if (rec) return;
     $("talk").classList.add("on");
-    $("talk").textContent = "सुन रहा हूँ… छोड़िए";
-    $("transcript").textContent = "सुन रहा हूँ…";
+    $("talk").textContent = "Listening… release to send";
+    $("transcript").textContent = "Listening…";
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
       const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
@@ -140,7 +140,7 @@
       rec = { ctx, stream, proc, chunks };
       if (!held) stopTalk();
     } catch (err) {
-      $("transcript").textContent = "Mic नहीं मिला: " + err.message;
+      $("transcript").textContent = "Mic error: " + err.message;
       $("talk").classList.remove("on");
       $("talk").textContent = IDLE_LABEL;
     }
@@ -157,22 +157,22 @@
     $("talk").textContent = IDLE_LABEL;
     const blob = encodeWav(chunks);
     if (blob.size <= 44) {
-      $("transcript").textContent = "कुछ सुनाई नहीं दिया।";
+      $("transcript").textContent = "Nothing recorded.";
       return;
     }
-    $("transcript").textContent = "सोच रहा हूँ…";
+    $("transcript").textContent = "Thinking…";
     try {
       const res = await fetch("/api/voice", { method: "POST", headers: { "content-type": "audio/wav" }, body: blob });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || data.error || "HTTP " + res.status);
-      $("transcript").textContent = data.transcript || "(खाली)";
+      $("transcript").textContent = data.transcript || "(empty)";
       $("confirm").textContent = data.confirmation || "";
       const t = data.timings || {};
       $("meta").textContent = `STT ${t.stt_ms} ms · chat ${t.chat_ms} ms · DB ${t.db_ms} ms · TTS ${t.tts_ms} ms` + (data.tool ? ` · ${data.tool.name}` : "");
       if (data.audio_base64) new Audio("data:audio/wav;base64," + data.audio_base64).play().catch(() => {});
       refresh();
     } catch (err) {
-      $("transcript").textContent = "गलती: " + err.message;
+      $("transcript").textContent = "Error: " + err.message;
     }
   }
 
