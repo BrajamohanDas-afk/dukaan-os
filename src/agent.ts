@@ -5,9 +5,9 @@ const SARVAM_BASE = "https://api.sarvam.ai";
 const CHAT_MODEL = "sarvam-105b-conversations";
 const STT_MODEL = "saaras:v4";
 const TTS_MODEL = "bulbul:v4-flash";
-const TTS_SPEAKER = "ishita_hi_ads";
-const TTS_LANGUAGE = "hi-IN";
-export const FALLBACK_CONFIRMATION = "समझ नहीं आया, फिर से बोलिए।";
+const TTS_SPEAKER = "shubh_enhi_ads";
+const TTS_LANGUAGE = "en-IN";
+export const FALLBACK_CONFIRMATION = "Sorry, I did not catch that. Please say it again.";
 
 const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call exactly one tool:
 - Sale, usually on udhaar/khata -> add_credit_entry. items: name as spoken, qty, unit. total_paise = rupees * 100, paid_paise = cash paid now (0 if none).
@@ -178,36 +178,36 @@ function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript:
         if (paidPaise > totalPaise) throw new Error("paid_paise exceeds total_paise");
         const result = addCreditEntry(db, { customer, items, totalPaise, paidPaise, rawUtterance: transcript });
         if (totalPaise - paidPaise > 0) {
-          const cash = paidPaise > 0 ? `, ${rupees(paidPaise)} नकद मिले` : "";
-          return `${result.customer} के खाते में ${rupees(totalPaise)} जोड़ दिए${cash}। अब बकाया ${rupees(result.balancePaise)} है।`;
+          const cash = paidPaise > 0 ? ` (${rupees(paidPaise)} cash paid)` : "";
+          return `${result.customer}'s khata: ${rupees(totalPaise)} added${cash}. Total pending ${rupees(result.balancePaise)}.`;
         }
-        return `${result.customer} से ${rupees(totalPaise)} नकद मिले। कोई उधार नहीं।`;
+        return `${rupees(totalPaise)} cash received from ${result.customer}. No udhaar.`;
       }
       case "record_payment": {
         const customer = asString(args.customer, "customer");
         const amountPaise = asPaise(args.amount_paise, "amount_paise");
         const result = recordPayment(db, customer, amountPaise, transcript);
-        if (result.balancePaise <= 0) return `${result.customer} ने ${rupees(amountPaise)} दिए। अब कोई बकाया नहीं है।`;
-        return `${result.customer} ने ${rupees(amountPaise)} दिए। अब बकाया ${rupees(result.balancePaise)} है।`;
+        if (result.balancePaise <= 0) return `${result.customer} paid ${rupees(amountPaise)}. No pending balance.`;
+        return `${result.customer} paid ${rupees(amountPaise)}. Total pending ${rupees(result.balancePaise)}.`;
       }
       case "get_udhaar": {
         const customer = args.customer === undefined || args.customer === null ? undefined : asString(args.customer, "customer");
         const result = getUdhaar(db, customer);
         if (customer !== undefined) {
           const row = result.rows[0];
-          return `${row?.name ?? customer} का बकाया ${rupees(result.totalPaise)} है।`;
+          return `${row?.name ?? customer} has ${rupees(result.totalPaise)} pending.`;
         }
-        if (result.totalPaise <= 0) return "अभी किसी का उधार बाकी नहीं है।";
+        if (result.totalPaise <= 0) return "No udhaar pending right now.";
         const top = result.rows[0];
-        const topLine = top ? ` सबसे ज़्यादा ${top.name} का ${rupees(top.balance_paise)} बकाया है।` : "";
-        return `कुल उधार ${rupees(result.totalPaise)} है।${topLine}`;
+        const topLine = top ? ` Highest: ${top.name} with ${rupees(top.balance_paise)}.` : "";
+        return `Total udhaar pending ${rupees(result.totalPaise)}.${topLine}`;
       }
       case "get_stock": {
         const item = args.item === undefined || args.item === null ? undefined : asString(args.item, "item");
         const rows = getStock(db, item);
-        if (rows.length === 0) return item !== undefined ? `${item} स्टॉक में नहीं मिला।` : "स्टॉक खाली है।";
+        if (rows.length === 0) return item !== undefined ? `${item} not found in stock.` : "Stock is empty.";
         const parts = rows.map((row) => `${row.name} ${row.qty} ${row.unit}`);
-        return `${parts.join(", ")} बचा है।`;
+        return `${parts.join(", ")} left.`;
       }
       default:
         return FALLBACK_CONFIRMATION;

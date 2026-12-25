@@ -15,7 +15,7 @@ const sale = addCreditEntry(db, {
   rawUtterance: "test",
 });
 assert.equal(sale.balancePaise, 18000);
-assert.equal(getStock(db, "aata").find((row) => row.name === "आटा")?.qty, 17);
+assert.equal(getStock(db, "आटा").find((row) => row.name === "Flour")?.qty, 17);
 
 const payment = recordPayment(db, "रमेश", 5000, "test");
 assert.equal(payment.balancePaise, 13000);
