@@ -31,7 +31,13 @@ function sendJson(res: ServerResponse, data: unknown, status: number): void {
 const db = openDb(DB_PATH);
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", "http://localhost");
+  } catch {
+    sendJson(res, { error: "bad_request" }, 400);
+    return;
+  }
 
   if (url.pathname === "/api/health") {
     sendJson(res, { ok: true }, 200);
