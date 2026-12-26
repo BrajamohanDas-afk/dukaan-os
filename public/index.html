@@ -3,219 +3,641 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Dukaan-OS · Voice Udhaar Ledger</title>
-<style>
-  :root { color-scheme: light; --bg: #f6f4ef; --card: #ffffff; --ink: #1c1c1c; --mute: #6b6b6b; --line: #e4e0d8; --accent: #1f6f4a; --warn: #b45309; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: center; gap: 12px; padding: 14px 22px; background: var(--card); border-bottom: 2px solid var(--ink); }
-  header h1 { margin: 0; font-size: 19px; letter-spacing: -0.01em; }
-  header .hi { color: var(--mute); font-size: 14px; }
-  header .badge { margin-left: auto; font-size: 12px; padding: 3px 10px; border: 1px solid var(--ink); border-radius: 999px; }
-  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 18px; padding: 18px 22px; min-height: calc(100vh - 56px); }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-  section { background: var(--card); border: 2px solid var(--ink); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--mute); margin: 0; }
-  .transcript { flex: 1; border: 1px dashed var(--line); border-radius: 8px; padding: 14px; color: var(--mute); font-size: 14px; min-height: 120px; }
-  .confirm { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-height: 44px; font-size: 16px; }
-  .confirm:empty { display: none; }
-  .foot { font-size: 12.5px; color: var(--mute); margin: 0; }
-  .voice-head { display: flex; align-items: center; gap: 10px; }
-  #lang { margin-left: auto; font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
-  #talk { padding: 14px 18px; font-size: 16px; font-weight: 600; border-radius: 10px; border: 2px solid var(--ink); background: var(--ink); color: #fff; cursor: pointer; touch-action: none; user-select: none; }
-  #talk.on { background: var(--warn); border-color: var(--warn); }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th { text-align: left; color: var(--mute); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-  td { padding: 7px 8px; border-bottom: 1px solid var(--line); }
-  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .empty { color: var(--mute); padding: 10px 8px; }
-  .bal { font-weight: 600; color: var(--accent); }
-  .tag { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); }
-  .kind-credit { color: var(--warn); }
-  .kind-payment { color: var(--accent); }
-</style>
+<meta name="color-scheme" content="dark" />
+<meta name="theme-color" content="#0E0E0D" />
+<title>Dukaan-OS — Voice khata for kirana shops</title>
+<meta name="description" content="Dukaan-OS takes a spoken sale, payment or stock line in Hindi, Hinglish or a regional language, writes it to the khata, and answers out loud in the same language." />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/styles/tokens.css" />
+<link rel="stylesheet" href="/styles/site.css" />
+<script src="/scripts/site.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>Dukaan-OS</h1>
-  <span class="hi">Speak your khata</span>
-  <span class="badge">Voice khata · live</span>
-</header>
-<main>
-  <section aria-label="Voice input">
-    <div class="voice-head">
-      <h2>Voice</h2>
-      <select id="lang" aria-label="Response language">
-        <option value="auto">Auto</option>
-        <option value="hi-IN">Hindi</option>
-        <option value="en-IN">English</option>
-        <option value="ta-IN">Tamil</option>
-        <option value="te-IN">Telugu</option>
-        <option value="bn-IN">Bengali</option>
-        <option value="mr-IN">Marathi</option>
-        <option value="gu-IN">Gujarati</option>
-        <option value="kn-IN">Kannada</option>
-        <option value="ml-IN">Malayalam</option>
-        <option value="pa-IN">Punjabi</option>
-        <option value="or-IN">Odia</option>
-      </select>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="container header-inner">
+    <div class="brand-group">
+      <a class="brand" href="/" aria-label="Dukaan-OS home">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8v8M11 6v12M14 9v6M17 10v4"/></svg>
+        <span class="brand-name">Dukaan-OS</span>
+      </a>
+      <span class="header-chip">Voice khata</span>
     </div>
-    <button id="talk" type="button">Hold to talk</button>
-    <div class="transcript" id="transcript" aria-live="polite">Hold the button, speak, then release.</div>
-    <div class="confirm" id="confirm" aria-live="polite"></div>
-    <p class="foot" id="meta"></p>
+
+    <nav class="site-nav" aria-label="Primary">
+      <a href="#product">Product</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#languages">Languages</a>
+      <a href="#evidence">Evidence</a>
+      <a href="#roadmap">Roadmap</a>
+    </nav>
+
+    <div class="header-actions">
+      <a class="header-quiet" href="/app">Workspace</a>
+      <a class="btn btn-primary btn-sm" href="/app">Try the live khata
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+      </a>
+    </div>
+
+    <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-menu" aria-label="Open menu">
+      <svg class="icon icon-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+      <svg class="icon icon-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+    </button>
+  </div>
+
+  <div class="mobile-menu" id="mobile-menu" hidden>
+    <nav aria-label="Mobile primary">
+      <a href="#product">Product</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#languages">Languages</a>
+      <a href="#evidence">Evidence</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="/app">Workspace</a>
+      <a class="btn btn-primary" href="/app">Try the live khata
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+
+  <!-- Hero -->
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="container hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow">
+          <svg class="eyebrow-mark" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 8v2M7 5v8M11 3v12M15 7v4"/></svg>
+          <span>Voice khata for kirana shops</span>
+        </p>
+        <h1 id="hero-title"><span class="hero-line">Your shop speaks.</span> <span class="hero-line">Your khata keeps up.</span></h1>
+        <p class="hero-sub">Dukaan-OS takes a spoken sale, payment or stock line in Hindi, Hinglish or a regional language, writes it to the khata, and answers out loud in the same language.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-lg" href="/app">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+            <span>Try the live khata</span>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </a>
+          <a class="btn btn-secondary btn-lg" href="#how-it-works">See how it works</a>
+        </div>
+        <p class="hero-proof">Synthetic 33-case eval: 33/33 tool calls · 21/22 exact write fields · p50 1.7 s</p>
+      </div>
+
+      <a class="console" href="/app" aria-label="Open the live khata">
+        <div class="console-head">
+          <span class="console-title">Live khata</span>
+          <span class="chip">Demo ledger</span>
+        </div>
+
+        <div class="console-speak">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          <span>Hold to speak</span>
+        </div>
+
+        <div class="console-wave" aria-hidden="true">
+          <svg class="wave-svg" viewBox="0 0 520 96" fill="none">
+            <path class="wave-muted" d="M8 43V53 M20 40V56 M32 37V59 M44 40V56 M56 42V54 M68 39V57 M80 35V61 M92 39V57 M104 42V54 M116 43V53 M128 44V52 M392 43V53 M404 40V56 M416 36V60 M428 39V57 M440 42V54 M452 40V56 M464 37V59 M476 34V62 M488 38V58 M500 41V55 M512 43V53"/>
+            <path class="wave-live" d="M140 42V54 M152 38V58 M164 31V65 M176 22V74 M188 14V82 M200 10V86 M212 18V78 M224 27V69 M236 36V60 M248 40V56 M260 37V59 M272 29V67 M284 20V76 M296 14V82 M308 23V73 M320 33V63 M332 38V58 M344 30V66 M356 19V77 M368 12V84 M380 25V71"/>
+          </svg>
+          <div class="wave-time"><span>0:00</span><span>0:04</span></div>
+        </div>
+
+        <div class="console-card">
+          <p class="console-label">You spoke</p>
+          <p class="console-quote" lang="hi-Latn">“Ramesh ke khate mein 2 kilo aata, 180 rupaye”</p>
+        </div>
+
+        <div class="console-card">
+          <p class="console-label">Khata confirmed</p>
+          <p class="console-confirm">Added ₹180 credit for Ramesh Kumar · 2 kg Flour</p>
+          <span class="audio-chip">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Play audio</span>
+          </span>
+        </div>
+
+        <div class="console-ledger">
+          <p class="console-label">Demo ledger entry</p>
+          <div class="demo-entry">
+            <svg class="voice-mark is-live" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>
+            <span class="demo-name">Ramesh Kumar</span>
+            <span class="demo-type">Credit sale</span>
+            <span class="demo-amount">+₹180</span>
+            <span class="demo-item">Flour 2 kg</span>
+            <span class="demo-time">2s ago</span>
+          </div>
+        </div>
+      </a>
+    </div>
   </section>
-  <section aria-label="Ledger">
-    <h2>Udhaar khata</h2>
-    <div id="customers"></div>
-    <h2>Stock</h2>
-    <div id="stock"></div>
-    <h2>Recent entries</h2>
-    <div id="entries"></div>
+
+  <!-- Proof strip -->
+  <section class="proof" aria-label="Synthetic evaluation at a glance">
+    <div class="container">
+      <dl class="proof-grid">
+        <div class="proof-item">
+          <dt>Tool calls correct</dt>
+          <dd>33 / 33</dd>
+        </div>
+        <div class="proof-item">
+          <dt>Write-field exact match</dt>
+          <dd>21 / 22</dd>
+        </div>
+        <div class="proof-item">
+          <dt>Median voice-to-confirmation</dt>
+          <dd>1.7 s</dd>
+        </div>
+        <div class="proof-item">
+          <dt>Response languages</dt>
+          <dd>11</dd>
+        </div>
+      </dl>
+      <p class="proof-caption">Measured on the repository's 33-case synthetic eval (2026-12-26).</p>
+    </div>
   </section>
+
+  <!-- Problem -->
+  <section class="section product" id="product" aria-labelledby="product-title">
+    <div class="container split split-product">
+      <div class="split-copy">
+        <h2 id="product-title">The khata waits for a free hand.</h2>
+        <p class="lede">A kirana counter does not pause. One hand packs atta, the other takes a payment, a customer asks for credit, and the notebook waits. Typing into an app from a counter is slow and easy to skip.</p>
+        <ul class="point-list">
+          <li>
+            <span class="point-icon">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+            </span>
+            <div>
+              <h3>One line, one entry</h3>
+              <p>Speak the sale, payment or stock change, and the row lands with the utterance that made it.</p>
+            </div>
+          </li>
+          <li>
+            <span class="point-icon">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+            </span>
+            <div>
+              <h3>Spoken answer, not a screen glance</h3>
+              <p>The confirmation plays out loud, so the counter keeps moving.</p>
+            </div>
+          </li>
+          <li>
+            <span class="point-icon">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            </span>
+            <div>
+              <h3>Every correction leaves a trace</h3>
+              <p>The old row stays marked corrected and points back to its replacement.</p>
+            </div>
+          </li>
+        </ul>
+      </div>
+
+      <div class="split-visual">
+        <div class="ledger-panel">
+          <div class="ledger-head">
+            <div>
+              <p class="panel-label">Khata excerpt</p>
+              <p class="ledger-name">Ramesh Kumar</p>
+              <p class="ledger-sub">3 recent entries</p>
+            </div>
+            <div class="ledger-total">
+              <span>Pending</span>
+              <strong>₹2,340</strong>
+            </div>
+          </div>
+          <ul class="entry-list">
+            <li class="entry">
+              <span class="entry-mark is-live">
+                <svg class="voice-mark" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>
+              </span>
+              <span class="entry-body">
+                <span class="entry-title">Credit sale</span>
+                <span class="entry-meta">Flour 2 kg · Today, 10:42</span>
+              </span>
+              <span class="entry-amount">+₹180</span>
+            </li>
+            <li class="entry">
+              <span class="entry-mark">
+                <svg class="voice-mark" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>
+              </span>
+              <span class="entry-body">
+                <span class="entry-title">Payment</span>
+                <span class="entry-meta">Cash · Today, 10:31</span>
+              </span>
+              <span class="entry-amount">−₹500</span>
+            </li>
+            <li class="entry">
+              <span class="entry-mark">
+                <svg class="voice-mark" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>
+              </span>
+              <span class="entry-body">
+                <span class="entry-title">Credit sale</span>
+                <span class="entry-meta">Sugar 2 kg, Tea 1 pack · Yesterday, 6:15 pm</span>
+              </span>
+              <span class="entry-amount">+₹240</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- How it works -->
+  <section class="section how" id="how-it-works" aria-labelledby="how-title">
+    <div class="container">
+      <div class="section-head">
+        <h2 id="how-title">Three steps, one spoken line</h2>
+        <p class="section-note">A spoken sale moves through a narrow pipeline and comes back as sound.</p>
+      </div>
+
+      <ol class="steps">
+        <li class="step">
+          <h3 class="step-title"><span class="step-num">1.</span> Speak</h3>
+          <p>Hold the button and say the sale in your own words.</p>
+        </li>
+        <li class="step">
+          <h3 class="step-title"><span class="step-num">2.</span> Decide</h3>
+          <p>The app maps the line to one narrow ledger tool: sale, payment, correction, stock or query.</p>
+        </li>
+        <li class="step">
+          <h3 class="step-title"><span class="step-num">3.</span> Answer</h3>
+          <p>SQLite updates, the row appears, and the confirmation comes back as audio.</p>
+        </li>
+      </ol>
+
+      <p class="pipeline">
+        <span class="pipeline-flow">speech → tool call → SQLite → spoken confirmation</span>
+        <span class="pipeline-meta">p50 1.7 s end to end · 33/33 tool calls</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- Feature blocks -->
+  <section class="section features" aria-labelledby="features-title">
+    <div class="container">
+      <h2 class="sr-only" id="features-title">Corrections, stock and questions</h2>
+
+      <div class="feature-row">
+        <div class="feature-copy">
+          <h3>Corrections that keep the old row</h3>
+          <p>Say <span lang="hi-Latn">“nahi, 180 nahi 150”</span>. The old entry stays marked corrected, the new row points back to it, and stock is restored and re-applied.</p>
+        </div>
+        <div class="feature-visual">
+          <div class="panel feature-panel">
+            <p class="panel-label">Ramesh Kumar · credit sale</p>
+            <ul class="entry-list">
+              <li class="entry entry-corrected">
+                <span class="entry-mark">
+                  <svg class="voice-mark" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>
+                </span>
+                <span class="entry-body">
+                  <span class="entry-title">Credit sale <span class="tag">corrected</span></span>
+                  <span class="entry-meta">Flour 2 kg · original row kept</span>
+                </span>
+                <span class="entry-amount amount-old">₹180</span>
+              </li>
+              <li class="entry-link">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                <span>Replacement row points back · stock restored and re-applied</span>
+              </li>
+              <li class="entry">
+                <span class="entry-mark is-live">
+                  <svg class="voice-mark" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>
+                </span>
+                <span class="entry-body">
+                  <span class="entry-title">Credit sale</span>
+                  <span class="entry-meta">Flour 2 kg · replaces the corrected row</span>
+                </span>
+                <span class="entry-amount">₹150</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="feature-row feature-row-reverse">
+        <div class="feature-copy">
+          <h3>Stock that refuses a short sale</h3>
+          <p>Add stock by voice or adjust for damage. A sale larger than stock is refused with the exact quantity left.</p>
+        </div>
+        <div class="feature-visual">
+          <div class="panel feature-panel">
+            <p class="panel-label">Stock · Sugar</p>
+            <div class="stock-item">
+              <div class="stock-line">
+                <span class="stock-name">Sugar</span>
+                <span class="stock-qty">2 kg left</span>
+              </div>
+              <div class="stock-bar" role="img" aria-label="Sugar stock is low at 2 kilograms"><span></span></div>
+            </div>
+            <div class="refusal">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+              <div>
+                <p class="refusal-title">5 kg sale refused</p>
+                <p class="refusal-text">Not enough Sugar in stock. Only 2 kg left.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="feature-row">
+        <div class="feature-copy">
+          <h3>One question, many names</h3>
+          <p><span lang="hi-Latn">“Ramesh aur Sunita ka kitna udhaar baki hai?”</span> returns both balances and the total. Same for multiple items.</p>
+        </div>
+        <div class="feature-visual">
+          <div class="panel feature-panel">
+            <p class="panel-label">You asked</p>
+            <p class="query-quote" lang="hi-Latn">“Ramesh aur Sunita ka kitna udhaar baki hai?”</p>
+            <dl class="query-rows">
+              <div>
+                <dt>Ramesh Kumar</dt>
+                <dd>₹2,340</dd>
+              </div>
+              <div>
+                <dt>Sunita Sharma</dt>
+                <dd>₹920</dd>
+              </div>
+              <div class="query-total">
+                <dt>Total</dt>
+                <dd>₹3,260</dd>
+              </div>
+            </dl>
+            <p class="query-foot">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              <span>Answered out loud in Hindi</span>
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Languages -->
+  <section class="section languages" id="languages" aria-labelledby="languages-title">
+    <div class="container split">
+      <div class="split-copy">
+        <h2 id="languages-title">Answers in the language you used</h2>
+        <p class="lede">The reply language follows the transcript script and Hinglish words. Short answers like <span lang="hi-Latn">“haan”</span> or <span lang="hi-Latn">“nahi”</span> keep the current language. You can also set it yourself.</p>
+        <ul class="mini-facts">
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+            <span>Script and Hinglish words pick the reply language</span>
+          </li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>
+            <span><span lang="hi-Latn">“Haan”</span> and <span lang="hi-Latn">“nahi”</span> keep the same language for the next turn</span>
+          </li>
+          <li>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
+            <span>Manual selector in the workspace overrides detection</span>
+          </li>
+        </ul>
+      </div>
+
+      <div class="split-visual">
+        <div class="panel language-panel">
+          <p class="panel-label">11 response languages</p>
+          <ul class="language-list">
+            <li><span class="lang-item"><svg class="voice-mark is-live" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7v4M7.5 4v10M11 6v6M14.5 8v2"/></svg>Hindi</span><span class="lang-script" lang="hi">हिन्दी</span></li>
+            <li><span class="lang-item">English</span></li>
+            <li><span class="lang-item">Tamil</span><span class="lang-script" lang="ta">தமிழ்</span></li>
+            <li><span class="lang-item">Telugu</span><span class="lang-script" lang="te">తెలుగు</span></li>
+            <li><span class="lang-item">Bengali</span><span class="lang-script" lang="bn">বাংলা</span></li>
+            <li><span class="lang-item">Marathi</span><span class="lang-script" lang="mr">मराठी</span></li>
+            <li><span class="lang-item">Gujarati</span><span class="lang-script" lang="gu">ગુજરાતી</span></li>
+            <li><span class="lang-item">Kannada</span><span class="lang-script" lang="kn">ಕನ್ನಡ</span></li>
+            <li><span class="lang-item">Malayalam</span><span class="lang-script" lang="ml">മലയാളം</span></li>
+            <li><span class="lang-item">Punjabi</span><span class="lang-script" lang="pa">ਪੰਜਾਬੀ</span></li>
+            <li><span class="lang-item">Odia</span><span class="lang-script" lang="or">ଓଡ଼ିଆ</span></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Evidence -->
+  <section class="section evidence" id="evidence" aria-labelledby="evidence-title">
+    <div class="container">
+      <div class="section-head">
+        <h2 id="evidence-title">What the eval shows</h2>
+        <p class="section-note">Synthetic voice, not shop-mic recordings: 33 cases across Hindi, English, Tamil, Telugu, Bengali and Marathi, run on 2026-12-26.</p>
+      </div>
+
+      <div class="evidence-grid">
+        <div class="table-wrap">
+          <table class="eval-table">
+            <caption class="sr-only">Synthetic eval results</caption>
+            <thead>
+              <tr>
+                <th scope="col">Measure</th>
+                <th scope="col">Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Tool accuracy</th>
+                <td>33 / 33</td>
+              </tr>
+              <tr>
+                <th scope="row">Write-field exact match</th>
+                <td>21 / 22</td>
+              </tr>
+              <tr>
+                <th scope="row">p50 latency</th>
+                <td>1718 ms</td>
+              </tr>
+              <tr>
+                <th scope="row">p95 latency</th>
+                <td>3071 ms</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="limits">
+          <h3>Limitations</h3>
+          <p>One Bengali eval case returns the customer name in Latin script, so the app asks to confirm a new customer as a safe fallback. Bulk clear-all-stock is not supported. One store per SQLite file. Audio is sent to Sarvam for processing and is not stored by the app.</p>
+        </div>
+      </div>
+
+      <a class="text-link" href="https://github.com/BrajamohanDas-afk/dukaan-os/blob/main/docs/eval-report.md" target="_blank" rel="noopener noreferrer">
+        <span>Read the full report</span>
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>
+      </a>
+    </div>
+  </section>
+
+  <!-- Trust and privacy -->
+  <section class="section trust" aria-labelledby="trust-title">
+    <div class="container">
+      <div class="section-head">
+        <h2 id="trust-title">Trust and privacy</h2>
+        <p class="section-note">Where the key, the rows and the audio live</p>
+      </div>
+      <ul class="trust-grid">
+        <li class="trust-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>
+          <div>
+            <h3>Key stays on the server</h3>
+            <p>The browser talks to the local Node server; no key in client code.</p>
+          </div>
+        </li>
+        <li class="trust-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>
+          <div>
+            <h3>SQLite is the source of truth</h3>
+            <p>Balances and confirmations come from database rows.</p>
+          </div>
+        </li>
+        <li class="trust-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          <div>
+            <h3>No audio saved</h3>
+            <p>Recordings are processed and discarded.</p>
+          </div>
+        </li>
+        <li class="trust-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/></svg>
+          <div>
+            <h3>Every correction is linked</h3>
+            <p>Old rows are marked corrected and point to the replacement.</p>
+          </div>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Roadmap -->
+  <section class="section roadmap" id="roadmap" aria-labelledby="roadmap-title">
+    <div class="container split split-roadmap">
+      <div class="split-copy">
+        <h2 id="roadmap-title">What comes after the counter demo</h2>
+        <p class="roadmap-honest"><strong>Not in this build.</strong> The current scope is a single-store voice khata.</p>
+      </div>
+      <ul class="roadmap-list">
+        <li>Billing and receipts</li>
+        <li>Suppliers and purchases</li>
+        <li>Best sellers</li>
+        <li>WhatsApp reminders</li>
+        <li>Staff roles</li>
+        <li>Multi-store</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- FAQ -->
+  <section class="section faq" id="faq" aria-labelledby="faq-title">
+    <div class="container split split-faq">
+      <div class="split-copy">
+        <h2 id="faq-title">Common questions</h2>
+        <p class="section-note">What the build does today, and what it does not.</p>
+      </div>
+      <div class="faq-list">
+        <details>
+          <summary>
+            <span>Does Dukaan-OS need internet?</span>
+            <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="faq-answer">
+            <p>Yes. Speech, model and voice calls run on Sarvam; the khata stays in local SQLite.</p>
+          </div>
+        </details>
+        <details>
+          <summary>
+            <span>Which languages does it answer in?</span>
+            <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="faq-answer">
+            <p>Hindi, English, Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam, Punjabi and Odia. The reply follows the script and Hinglish words in your line, and short answers like <span lang="hi-Latn">“haan”</span> or <span lang="hi-Latn">“nahi”</span> keep the current language.</p>
+          </div>
+        </details>
+        <details>
+          <summary>
+            <span>Is my audio stored?</span>
+            <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="faq-answer">
+            <p>No. Audio is sent for processing and not written to disk by this app.</p>
+          </div>
+        </details>
+        <details>
+          <summary>
+            <span>Can I clear all stock in one line?</span>
+            <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="faq-answer">
+            <p>Not yet. Adjust one item at a time; bulk clear is on the roadmap.</p>
+          </div>
+        </details>
+        <details>
+          <summary>
+            <span>Can two people use the same shop?</span>
+            <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="faq-answer">
+            <p>Not yet. Single-store, single-user prototype.</p>
+          </div>
+        </details>
+        <details>
+          <summary>
+            <span>Where is the code?</span>
+            <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="faq-answer">
+            <p>On GitHub: <a href="https://github.com/BrajamohanDas-afk/dukaan-os" target="_blank" rel="noopener noreferrer">BrajamohanDas-afk/dukaan-os</a>, with setup steps in the README.</p>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- Final CTA -->
+  <section class="cta" aria-labelledby="cta-title">
+    <div class="container cta-inner">
+      <h2 id="cta-title">Speak the next sale.</h2>
+      <div class="cta-actions">
+        <a class="btn btn-primary btn-lg" href="/app">
+          <span>Open the workspace</span>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </a>
+        <a class="btn btn-secondary btn-lg" href="https://github.com/BrajamohanDas-afk/dukaan-os" target="_blank" rel="noopener noreferrer">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
+          <span>Read the code</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
 </main>
-<script>
-  const $ = (id) => document.getElementById(id);
-  const SAMPLE_RATE = 16000;
-  const IDLE_LABEL = "Hold to talk";
-  const LANG_KEY = "dukaan.lang";
-  const langSelect = $("lang");
-  try {
-    const savedLang = localStorage.getItem(LANG_KEY);
-    if (savedLang && [...langSelect.options].some((o) => o.value === savedLang)) langSelect.value = savedLang;
-  } catch {}
-  langSelect.addEventListener("change", () => {
-    try { localStorage.setItem(LANG_KEY, langSelect.value); } catch {}
-  });
 
-  const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
-  function rupees(paise) {
-    return "₹" + inr.format(Math.round(paise / 100));
-  }
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-top">
+      <div class="footer-brand">
+        <a class="brand" href="/" aria-label="Dukaan-OS home">
+          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8v8M11 6v12M14 9v6M17 10v4"/></svg>
+          <span class="brand-name">Dukaan-OS</span>
+        </a>
+        <p class="footer-tagline">Voice khata for kirana shops</p>
+      </div>
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="#product">Product</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#evidence">Evidence</a>
+        <a href="#roadmap">Roadmap</a>
+        <a href="https://github.com/BrajamohanDas-afk/dukaan-os" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+    <div class="footer-bottom">
+      <p>Design process: Impeccable + unslop by <a href="https://x.com/heydamir" target="_blank" rel="noopener noreferrer">@heydamir</a> (CC BY 4.0)</p>
+      <p>Built for Sarvam Year-End Hackathon</p>
+    </div>
+  </div>
+</footer>
 
-  function table(headers, rows, emptyText) {
-    if (rows.length === 0) return `<div class="empty">${emptyText}</div>`;
-    const head = headers.map((h) => `<th class="${h.num ? "num" : ""}">${h.label}</th>`).join("");
-    const body = rows.map((r) => "<tr>" + r.map((c) => `<td class="${c.num ? "num" : ""} ${c.cls ?? ""}">${c.text}</td>`).join("") + "</tr>").join("");
-    return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
-  }
-
-  async function refresh() {
-    try {
-      const res = await fetch("/api/ledger", { cache: "no-store" });
-      if (!res.ok) throw new Error("ledger " + res.status);
-      const s = await res.json();
-      $("customers").innerHTML = table(
-        [{ label: "Customer" }, { label: "Pending", num: true }],
-        s.customers.map((c) => [{ text: c.name }, { text: rupees(c.balance_paise), num: true, cls: "bal" }]),
-        "No customers yet — speak a sale to add one."
-      );
-      $("stock").innerHTML = table(
-        [{ label: "Item" }, { label: "Qty", num: true }, { label: "Unit" }, { label: "Price", num: true }],
-        s.stock.map((i) => [{ text: i.name }, { text: String(i.qty), num: true }, { text: i.unit }, { text: rupees(i.price_paise), num: true }]),
-        "Stock table is empty."
-      );
-      $("entries").innerHTML = table(
-        [{ label: "#" }, { label: "Customer" }, { label: "Type" }, { label: "Amount", num: true }, { label: "Paid", num: true }],
-        s.entries.map((e) => [{ text: String(e.id) }, { text: e.customer ?? "—" }, { text: `<span class="tag kind-${e.kind}">${e.kind}</span>${e.status === "corrected" ? ' <span class="tag">corrected</span>' : ""}` }, { text: rupees(e.amount_paise), num: true }, { text: rupees(e.paid_paise), num: true }]),
-        "No entries yet."
-      );
-    } catch (err) {
-      console.error(err);
-    }
-  }
-
-  function encodeWav(chunks) {
-    let total = 0;
-    for (const c of chunks) total += c.length;
-    const buffer = new ArrayBuffer(44 + total * 2);
-    const view = new DataView(buffer);
-    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-    writeStr(0, "RIFF"); view.setUint32(4, 36 + total * 2, true); writeStr(8, "WAVE"); writeStr(12, "fmt ");
-    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-    view.setUint32(24, SAMPLE_RATE, true); view.setUint32(28, SAMPLE_RATE * 2, true);
-    view.setUint16(32, 2, true); view.setUint16(34, 16, true); writeStr(36, "data"); view.setUint32(40, total * 2, true);
-    let off = 44;
-    for (const c of chunks) {
-      for (let i = 0; i < c.length; i++) {
-        const s = Math.max(-1, Math.min(1, c[i]));
-        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-        off += 2;
-      }
-    }
-    return new Blob([buffer], { type: "audio/wav" });
-  }
-
-  let rec = null;
-  let held = false;
-
-  async function startTalk() {
-    if (rec) return;
-    $("talk").classList.add("on");
-    $("talk").textContent = "Listening… release to send";
-    $("transcript").textContent = "Listening…";
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-      const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
-      await ctx.resume();
-      const source = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const chunks = [];
-      proc.onaudioprocess = (e) => { chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
-      source.connect(proc);
-      proc.connect(ctx.destination);
-      rec = { ctx, stream, proc, chunks };
-      if (!held) stopTalk();
-    } catch (err) {
-      $("transcript").textContent = "Mic error: " + err.message;
-      $("talk").classList.remove("on");
-      $("talk").textContent = IDLE_LABEL;
-    }
-  }
-
-  async function stopTalk() {
-    if (!rec) return;
-    const { ctx, stream, proc, chunks } = rec;
-    rec = null;
-    proc.disconnect();
-    ctx.close();
-    for (const track of stream.getTracks()) track.stop();
-    $("talk").classList.remove("on");
-    $("talk").textContent = IDLE_LABEL;
-    const blob = encodeWav(chunks);
-    if (blob.size <= 44) {
-      $("transcript").textContent = "Nothing recorded.";
-      return;
-    }
-    $("transcript").textContent = "Thinking…";
-    try {
-      const res = await fetch("/api/voice?language=" + encodeURIComponent(langSelect.value), { method: "POST", headers: { "content-type": "audio/wav" }, body: blob });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || data.error || "HTTP " + res.status);
-      $("transcript").textContent = data.transcript || "(empty)";
-      $("confirm").textContent = data.confirmation || "";
-      const t = data.timings || {};
-      $("meta").textContent = `STT ${t.stt_ms} ms · chat ${t.chat_ms} ms · DB ${t.db_ms} ms · TTS ${t.tts_ms} ms` + (data.tool ? ` · ${data.tool.name}` : "") + (data.language_code ? ` · lang ${data.language_code}` : "");
-      if (data.audio_base64) new Audio("data:audio/wav;base64," + data.audio_base64).play().catch(() => {});
-      refresh();
-    } catch (err) {
-      $("transcript").textContent = "Error: " + err.message;
-    }
-  }
-
-  const talk = $("talk");
-  talk.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    held = true;
-    talk.setPointerCapture(e.pointerId);
-    startTalk();
-  });
-  talk.addEventListener("pointerup", () => { held = false; stopTalk(); });
-  talk.addEventListener("pointercancel", () => { held = false; stopTalk(); });
-  talk.addEventListener("contextmenu", (e) => e.preventDefault());
-
-  refresh();
-  setInterval(refresh, 2500);
-</script>
 </body>
 </html>

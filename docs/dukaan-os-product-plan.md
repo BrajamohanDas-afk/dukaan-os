@@ -62,10 +62,9 @@ and udhaar ledger for kirana stores.
 -   **Runtime:** Node.js 24
 -   **Language:** TypeScript
 -   **Database:** SQLite using `node:sqlite`
--   **Speech-to-text:** Sarvam Saaras v4
--   **LLM / tool calling:** Sarvam chat completions, using
-    `sarvam-105b-conversations`
--   **Text-to-speech:** Sarvam Bulbul v4 Flash
+-   **Speech-to-text:** Sarvam platform speech-to-text
+-   **LLM / tool calling:** Sarvam chat completions with tool calling
+-   **Text-to-speech:** Sarvam platform text-to-speech
 -   **Frontend:** browser-based web UI in `public/index.html`
 -   **Money representation:** integer paise rather than floating-point
     rupees

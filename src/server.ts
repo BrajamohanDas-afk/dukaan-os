@@ -15,6 +15,7 @@ const CONTENT_TYPES: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -85,7 +86,9 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  const requested = url.pathname === "/" ? "/index.html" : url.pathname;
+  let requested = url.pathname;
+  if (url.pathname === "/") requested = "/index.html";
+  else if (url.pathname === "/app" || url.pathname === "/app/") requested = "/app.html";
   if (requested.includes("..") || requested.includes("\0")) {
     sendJson(res, { error: "not_found" }, 404);
     return;

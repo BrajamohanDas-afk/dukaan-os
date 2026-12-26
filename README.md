@@ -18,7 +18,7 @@ Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 - **New-customer confirmation**: a sale or payment for an unknown customer becomes a spoken yes/no question; nothing is written until confirmed.
 - **Unknown-product refusal**: sales never auto-create catalog items; the confirmation tells the shopkeeper to add stock first.
 - **Daily summary**: today's entries, udhaar added and cash received.
-- **Multilingual confirmations**: the detected transcript language selects the translation and voice-output language (Hindi, English, Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia), with an English fallback.
+- **Multilingual confirmations (11 response languages)**: the detected transcript language selects the translation and voice-output language (Hindi, English, Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia), with an English fallback.
 - **Decisions-API intent gate and idempotency**: chatter is skipped, summary requests are answered directly, other intents go to chat tool calling, and duplicate write utterances within 10 seconds are suppressed.
 
 ## Stack
@@ -32,7 +32,7 @@ Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 | Reasoning + tools | Sarvam chat completions with tool calling |
 | Translation | Sarvam translation |
 | Speech out | Sarvam voice output (per-language voice, WAV audio returned as base64) |
-| UI | Single-page HTML/JS in `public/index.html` with browser mic capture |
+| UI | Plain HTML/CSS/JS in `public/`: `/` landing (`index.html`) and `/app` workspace (`app.html`), browser mic capture, no build step |
 
 ## Architecture
 
@@ -89,14 +89,36 @@ Seeded catalog: Flour (kg), Oil (litre), Sugar (kg), Tea (pack), Dal (kg), Rice 
 ```bash
 npm install
 cp .env.example .env     # set SARVAM_API_KEY from https://indus.sarvam.ai/key-management
-npm run dev              # http://localhost:3000
+npm run dev              # http://localhost:3000 (landing and /app workspace)
 npm run check            # database + ledger assertions
 npm run eval             # 33-case synthetic-voice evaluation
 npm run smoke            # one spoken entry through the live pipeline
 npm run typecheck
+npm run seed:demo        # load demo khata data; clears existing rows in the target DB
 ```
 
 `npm run eval -- --write` also writes `docs/eval-report.md`. The server and scripts load `.env` when present; never commit it.
+
+## Web surface
+
+Two static pages served by `src/server.ts`, with no build step and an unchanged API (`GET /api/health`, `GET /api/ledger`, `POST /api/voice?language=...`):
+
+- `/` (`public/index.html`) — the landing page: hero with a labelled `Demo ledger` preview, measured proof strip, problem, how it works, feature blocks for corrections, the stock guard and multi-name questions, languages, evidence, trust, roadmap and FAQ. The page is static and makes no live API calls.
+- `/app` (`public/app.html`) — the voice khata workspace: the hold-to-talk console (waveform, transcript, confirmation, timings and audio playback), three summary stats from `/api/ledger`, and the `Udhaar khata`, `Stock` and `Recent entries` tables. It refreshes from `/api/ledger` and writes through `POST /api/voice`.
+
+A fresh database file is seeded only with the six catalog items. `npm run seed:demo` loads 14 customers, 6 stock items and 8 entries today into the configured database (`data/dukaan.db`, or `DUKAAN_DB_PATH` if set). **It clears every table first**, so do not run it against data you want to keep.
+
+Screenshots from the final build:
+
+| Landing desktop (1440×900) | Landing mobile (390×844) |
+|---|---|
+| ![Landing page, desktop](docs/screenshots/landing-desktop.png) | ![Landing page, mobile](docs/screenshots/landing-mobile.png) |
+
+| Workspace desktop (1440×900) | Workspace mobile (390×844) |
+|---|---|
+| ![Voice khata workspace, desktop](docs/screenshots/workspace-desktop.png) | ![Voice khata workspace, mobile](docs/screenshots/workspace-mobile.png) |
+
+Landing/workspace design process: Impeccable + unslop by @heydamir (CC BY 4.0).
 
 ## Evaluation
 
@@ -193,12 +215,18 @@ See [`docs/plans/2026-12-25-hackathon-scope-design.md`](docs/plans/2026-12-25-ha
 src/db.ts            SQLite schema, ledger/stock writes, queries and corrections
 src/voice.ts         intent classification, translation and multilingual voice-output helpers
 src/agent.ts         voice loop: speech-to-text -> intent gate -> chat tool calling -> confirmation -> speech
-src/server.ts        node:http server: static UI + /api/health, /api/ledger, /api/voice
-public/index.html    split-screen UI: hold-to-talk panel left, ledger and stock tables right
+src/server.ts        node:http server: static pages + /api/health, /api/ledger, /api/voice
+public/index.html    / landing page: product story, static demo ledger, evidence, FAQ
+public/app.html      /app workspace: voice console, summary stats, khata, stock, recent entries
+public/styles/       tokens.css, site.css, app.css; public/scripts/ workspace and console JS
+public/fonts/        self-hosted woff2 files and OFL license texts
 scripts/check.ts     database + ledger self-check
 scripts/eval.ts      33-case synthetic-voice evaluation
+scripts/seed-demo.ts demo khata data for the workspace (clears existing rows)
 scripts/smoke.ts     live end-to-end probe
 docs/DECISIONS.md    architecture decisions
+docs/design-references/  approved mockups and reference captures
+docs/screenshots/    final landing and workspace captures
 docs/plans/          hackathon scope decision and roadmap source
 data/                SQLite file (gitignored)
 ```

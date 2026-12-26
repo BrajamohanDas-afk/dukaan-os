@@ -64,6 +64,12 @@ export interface StockRow {
   price_paise: number;
 }
 
+export interface EntryItemRow {
+  name: string;
+  qty: number;
+  unit: string;
+}
+
 export interface RecentEntry {
   id: number;
   customer: string | null;
@@ -72,12 +78,26 @@ export interface RecentEntry {
   paid_paise: number;
   status: string;
   created_at: string;
+  note: string;
+  reverses_entry_id: number | null;
+  reversed_amount_paise: number | null;
+  items: EntryItemRow[];
+}
+
+export interface LedgerSummary {
+  pending_paise: number;
+  customers_count: number;
+  pending_customers_count: number;
+  entries_today: number;
+  pending_change_today_paise: number;
+  last_entry_at: string | null;
 }
 
 export interface LedgerSnapshot {
   customers: LedgerCustomer[];
   stock: StockRow[];
   entries: RecentEntry[];
+  summary: LedgerSummary;
 }
 
 export function openDb(path: string): DatabaseSync {
@@ -117,7 +137,7 @@ export function ledgerSnapshot(db: DatabaseSync): LedgerSnapshot {
     )
     .all() as unknown as StockRow[];
 
-  const entries = db
+  const entryRows = db
     .prepare(
       `SELECT e.id AS id,
               c.name AS customer,
@@ -125,15 +145,93 @@ export function ledgerSnapshot(db: DatabaseSync): LedgerSnapshot {
               e.amount_paise AS amount_paise,
               e.paid_paise AS paid_paise,
               e.status AS status,
-              e.created_at AS created_at
+              e.created_at AS created_at,
+              e.note AS note,
+              e.reverses_entry_id AS reverses_entry_id,
+              original.amount_paise AS reversed_amount_paise
          FROM entries e
          LEFT JOIN customers c ON c.id = e.customer_id
+         LEFT JOIN entries original ON original.id = e.reverses_entry_id
         ORDER BY e.id DESC
         LIMIT 15`,
     )
-    .all() as unknown as RecentEntry[];
+    .all() as unknown as {
+    id: number;
+    customer: string | null;
+    kind: string;
+    amount_paise: number;
+    paid_paise: number;
+    status: string;
+    created_at: string;
+    note: string;
+    reverses_entry_id: number | null;
+    reversed_amount_paise: number | null;
+  }[];
 
-  return { customers, stock, entries };
+  const itemRows = db
+    .prepare(
+      `SELECT ei.entry_id AS entry_id,
+              i.name AS name,
+              ei.qty AS qty,
+              ei.unit AS unit
+         FROM entry_items ei
+         JOIN items i ON i.id = ei.item_id
+         JOIN (SELECT id FROM entries ORDER BY id DESC LIMIT 15) recent ON recent.id = ei.entry_id
+        ORDER BY ei.id ASC`,
+    )
+    .all() as unknown as { entry_id: number; name: string; qty: number; unit: string }[];
+
+  const itemsByEntry = new Map<number, EntryItemRow[]>();
+  for (const row of itemRows) {
+    const item: EntryItemRow = { name: row.name, qty: row.qty, unit: row.unit };
+    const list = itemsByEntry.get(row.entry_id);
+    if (list) list.push(item);
+    else itemsByEntry.set(row.entry_id, [item]);
+  }
+
+  const entries: RecentEntry[] = entryRows.map((row) => ({
+    id: row.id,
+    customer: row.customer,
+    kind: row.kind,
+    amount_paise: row.amount_paise,
+    paid_paise: row.paid_paise,
+    status: row.status,
+    created_at: row.created_at,
+    note: row.note,
+    reverses_entry_id: row.reverses_entry_id,
+    reversed_amount_paise: row.reversed_amount_paise,
+    items: itemsByEntry.get(row.id) ?? [],
+  }));
+
+  const pendingCustomers = customers.filter((row) => row.balance_paise > 0);
+  const pendingPaise = pendingCustomers.reduce((sum, row) => sum + row.balance_paise, 0);
+
+  const today = db
+    .prepare(
+      `SELECT COUNT(*) AS entries_today,
+              COALESCE(SUM(CASE
+                WHEN status = 'active' AND kind = 'credit' THEN amount_paise - paid_paise
+                WHEN status = 'active' AND kind = 'payment' THEN -amount_paise
+                ELSE 0 END), 0) AS pending_change_today_paise
+         FROM entries
+        WHERE date(created_at) = date('now')`,
+    )
+    .get() as unknown as { entries_today: number; pending_change_today_paise: number };
+
+  const lastEntry = db.prepare("SELECT MAX(created_at) AS last_entry_at FROM entries").get() as unknown as {
+    last_entry_at: string | null;
+  };
+
+  const summary: LedgerSummary = {
+    pending_paise: pendingPaise,
+    customers_count: customers.length,
+    pending_customers_count: pendingCustomers.length,
+    entries_today: today.entries_today,
+    pending_change_today_paise: today.pending_change_today_paise,
+    last_entry_at: lastEntry.last_entry_at,
+  };
+
+  return { customers, stock, entries, summary };
 }
 
 const ITEM_ALIASES: Record<string, string> = {

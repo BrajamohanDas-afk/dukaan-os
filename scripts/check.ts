@@ -13,6 +13,7 @@ import {
   getStockFor,
   getUdhaar,
   getUdhaarFor,
+  ledgerSnapshot,
   openDb,
   recordPayment,
   recordStockIn,
@@ -544,6 +545,126 @@ assert.deepEqual(stockFor[0], { name: "Flour", stock: { name: "Flour", unit: "kg
 assert.deepEqual(stockFor[1], { name: "Oil", stock: { name: "Oil", unit: "litre", qty: 12, price_paise: 14000 } });
 assert.deepEqual(getStockFor(multiDb, ["mystery"]), [{ name: "mystery", stock: null }]);
 multiDb.close();
+
+// ledgerSnapshot extension: entry detail fields, items, reversal info, and summary
+const snapDb = openDb(":memory:");
+seedIfEmpty(snapDb);
+const snapRameshCredit = addCreditEntry(snapDb, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 2, unit: "kg" }],
+  totalPaise: 20000,
+  paidPaise: 5000,
+  rawUtterance: "test",
+});
+const snapRameshCashSale = addCreditEntry(snapDb, {
+  customer: "Ramesh",
+  items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  totalPaise: 3000,
+  paidPaise: 3000,
+  rawUtterance: "test",
+});
+recordPayment(snapDb, "Ramesh", 5000, "test");
+const snapSunitaCredit = addCreditEntry(snapDb, {
+  customer: "Sunita",
+  items: [{ name: "Oil", qty: 1, unit: "litre" }],
+  totalPaise: 12000,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const snapVikramCredit = addCreditEntry(snapDb, {
+  customer: "Vikram",
+  items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  totalPaise: 10000,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const snapVikramFix = correctLastEntry(snapDb, {
+  newTotalPaise: 7000,
+  newItems: [{ name: "Sugar", qty: 2, unit: "kg" }],
+  rawUtterance: "test",
+});
+addCreditEntry(snapDb, { customer: "Mohan", items: [], totalPaise: 4000, paidPaise: 0, rawUtterance: "test" });
+recordPayment(snapDb, "Mohan", 4000, "test");
+snapDb.prepare("UPDATE entries SET note = ? WHERE id = ?").run("Oil 1 L", snapSunitaCredit.entryId);
+
+const snap = ledgerSnapshot(snapDb);
+assert.deepEqual(
+  snap.customers.map((row) => ({ name: row.name, balance_paise: row.balance_paise })),
+  [
+    { name: "Sunita", balance_paise: 12000 },
+    { name: "Ramesh", balance_paise: 10000 },
+    { name: "Vikram", balance_paise: 7000 },
+    { name: "Mohan", balance_paise: 0 },
+  ],
+);
+assert.equal(snap.summary.pending_paise, 29000);
+assert.equal(snap.summary.customers_count, 4);
+assert.equal(snap.summary.pending_customers_count, 3);
+// entries_today counts every entry created today, including the corrected original and cash sale
+assert.equal(snap.summary.entries_today, 8);
+// pending change only counts active entries: +15000 +12000 +7000 +4000 -5000 -4000
+assert.equal(snap.summary.pending_change_today_paise, 29000);
+assert.equal(snap.entries.length, 8);
+assert.equal(typeof snap.summary.last_entry_at, "string");
+assert.equal(snap.summary.last_entry_at, snap.entries[0]?.created_at);
+
+const latestEntry = snap.entries[0];
+assert.equal(latestEntry?.customer, "Mohan");
+assert.equal(latestEntry?.kind, "payment");
+assert.equal(latestEntry?.amount_paise, 4000);
+assert.equal(latestEntry?.note, "");
+assert.equal(latestEntry?.reverses_entry_id, null);
+assert.equal(latestEntry?.reversed_amount_paise, null);
+assert.deepEqual(latestEntry?.items, []);
+
+const rameshCreditEntry = snap.entries.find((entry) => entry.id === snapRameshCredit.entryId);
+assert.equal(rameshCreditEntry?.kind, "credit");
+assert.equal(rameshCreditEntry?.paid_paise, 5000);
+assert.equal(rameshCreditEntry?.note, "");
+assert.equal(rameshCreditEntry?.reverses_entry_id, null);
+assert.equal(rameshCreditEntry?.reversed_amount_paise, null);
+assert.deepEqual(rameshCreditEntry?.items, [{ name: "Flour", qty: 2, unit: "kg" }]);
+
+const cashSaleEntry = snap.entries.find((entry) => entry.id === snapRameshCashSale.entryId);
+assert.equal(cashSaleEntry?.kind, "cash_sale");
+assert.equal(cashSaleEntry?.paid_paise, 3000);
+assert.deepEqual(cashSaleEntry?.items, [{ name: "Sugar", qty: 1, unit: "kg" }]);
+
+const sunitaEntry = snap.entries.find((entry) => entry.id === snapSunitaCredit.entryId);
+assert.equal(sunitaEntry?.note, "Oil 1 L");
+assert.deepEqual(sunitaEntry?.items, [{ name: "Oil", qty: 1, unit: "litre" }]);
+
+const vikramFixEntry = snap.entries.find((entry) => entry.id === snapVikramFix.newEntryId);
+assert.equal(vikramFixEntry?.status, "active");
+assert.equal(vikramFixEntry?.kind, "credit");
+assert.equal(vikramFixEntry?.amount_paise, 7000);
+assert.equal(vikramFixEntry?.reverses_entry_id, snapVikramCredit.entryId);
+assert.equal(vikramFixEntry?.reversed_amount_paise, 10000);
+assert.deepEqual(vikramFixEntry?.items, [{ name: "Sugar", qty: 2, unit: "kg" }]);
+
+const vikramOriginalEntry = snap.entries.find((entry) => entry.id === snapVikramCredit.entryId);
+assert.equal(vikramOriginalEntry?.status, "corrected");
+assert.equal(vikramOriginalEntry?.reverses_entry_id, null);
+assert.equal(vikramOriginalEntry?.reversed_amount_paise, null);
+assert.deepEqual(vikramOriginalEntry?.items, [{ name: "Sugar", qty: 1, unit: "kg" }]);
+snapDb.close();
+
+// empty database yields zeroed summary and null last_entry_at
+const emptySnapDb = openDb(":memory:");
+assert.deepEqual(ledgerSnapshot(emptySnapDb), {
+  customers: [],
+  stock: [],
+  entries: [],
+  summary: {
+    pending_paise: 0,
+    customers_count: 0,
+    pending_customers_count: 0,
+    entries_today: 0,
+    pending_change_today_paise: 0,
+    last_entry_at: null,
+  },
+});
+emptySnapDb.close();
 
 console.log("ledger check ok");
 db.close();
