@@ -35,6 +35,7 @@ interface Expect {
   balanceCustomer?: string;
   balancePaise?: number;
   confirmationContains?: string;
+  namesField?: { field: "customers" | "items"; values: string[] };
 }
 
 interface EvalCase {
@@ -349,9 +350,53 @@ const CASES: EvalCase[] = [
     text: "रमेशचा किती udhaar बाकी आहे?",
     expect: { tool: "get_udhaar" },
   },
+  {
+    id: 31,
+    lang: "hi-IN",
+    category: "multi_udhaar_query",
+    text: "रमेश और सुनीता का कितना उधार बाकी है?",
+    setup: (db) => {
+      setupCredit(db, "Ramesh", 18000);
+      setupCredit(db, "Sunita", 9000);
+    },
+    expect: {
+      tool: "get_udhaar",
+      namesField: { field: "customers", values: ["Ramesh", "Sunita"] },
+      confirmationContains: "₹270",
+    },
+  },
+  {
+    id: 32,
+    lang: "hi-IN",
+    category: "multi_stock_query",
+    text: "आटा और तेल कितना बचा है?",
+    expect: {
+      tool: "get_stock",
+      namesField: { field: "items", values: ["Flour", "Oil"] },
+      confirmationContains: "Flour 20 kg, Oil 12 litre left.",
+    },
+  },
+  {
+    id: 33,
+    lang: "hi-IN",
+    category: "payment_correction",
+    text: "नहीं, रमेश ने 100 नहीं 80 रुपये दिए थे।",
+    setup: (db) => {
+      ensureCustomer(db, "Ramesh");
+      setupCredit(db, "Ramesh", 18000);
+      setupPayment(db, "Ramesh", 10000);
+    },
+    expect: {
+      tool: "correct_last_entry",
+      balanceCustomer: "Ramesh",
+      balancePaise: 10000,
+      amountPaise: 8000,
+      confirmationContains: "payment corrected to ₹80",
+    },
+  },
 ];
 
-if (CASES.length !== 30) throw new Error(`expected 30 cases, found ${CASES.length}`);
+if (CASES.length !== 33) throw new Error(`expected 33 cases, found ${CASES.length}`);
 
 interface Check {
   name: string;
@@ -461,7 +506,14 @@ function evaluateFields(db: DatabaseSync, c: EvalCase, result: VoiceResult): Che
   }
 
   if (expect.amountPaise !== undefined) {
-    const got = args !== null ? numberFrom(args.amount_paise) : null;
+    let got: number | null = null;
+    if (args !== null) {
+      const raw =
+        result.tool?.name === "correct_last_entry"
+          ? (args.new_amount_paise ?? args.new_paid_paise)
+          : args.amount_paise;
+      got = numberFrom(raw);
+    }
     checks.push({
       name: "amount_paise",
       ok: got === expect.amountPaise,
@@ -476,6 +528,26 @@ function evaluateFields(db: DatabaseSync, c: EvalCase, result: VoiceResult): Che
       name: "items",
       ok: got !== null && mapsEqual(got, expected),
       detail: `items got ${got === null ? "missing" : JSON.stringify(got)}, expected ${JSON.stringify(expected)}`,
+    });
+  }
+
+  if (expect.namesField !== undefined) {
+    const { field, values } = expect.namesField;
+    const raw = args !== null ? args[field] : undefined;
+    const got =
+      Array.isArray(raw) && raw.every((entry): entry is string => typeof entry === "string") ? raw : null;
+    const resolve = (name: string): string => {
+      const resolved = field === "customers" ? findCustomerByName(db, name)?.name : findItemStock(db, name)?.name;
+      return norm(resolved ?? name);
+    };
+    const gotSet = got !== null ? new Set(got.map(resolve)) : null;
+    const expectedSet = new Set(values.map(resolve));
+    const ok =
+      gotSet !== null && gotSet.size === expectedSet.size && [...expectedSet].every((name) => gotSet.has(name));
+    checks.push({
+      name: field,
+      ok,
+      detail: `${field} got ${got === null ? "missing" : JSON.stringify(got)}, expected ${JSON.stringify(values)}`,
     });
   }
 

@@ -10,7 +10,9 @@ import {
   getCustomerLedger,
   getDailySummary,
   getStock,
+  getStockFor,
   getUdhaar,
+  getUdhaarFor,
   openDb,
   recordPayment,
   recordStockIn,
@@ -463,6 +465,85 @@ phonetic2Db
 assert.equal(findCustomerByName(phonetic2Db, "Sunitha")?.name, "Sunitha");
 assert.equal(findCustomerByName(phonetic2Db, "Suneeta"), null);
 phonetic2Db.close();
+
+// payment correction accepts newPaidPaise: credit 180, payment 100 corrected to 80 leaves 100 owed
+const payFixDb = openDb(":memory:");
+seedIfEmpty(payFixDb);
+const payFixCredit = addCreditEntry(payFixDb, {
+  customer: "रमेश",
+  items: [{ name: "आटा", qty: 2, unit: "kg" }],
+  totalPaise: 18000,
+  paidPaise: 0,
+  rawUtterance: "2 kilo atta likh do, 180 rupaye",
+});
+assert.equal(payFixCredit.balancePaise, 18000);
+const originalPayment = recordPayment(payFixDb, "रमेश", 10000, "Ramesh ne 100 rupaye diye");
+assert.equal(originalPayment.balancePaise, 8000);
+const fixedPayment = correctLastEntry(payFixDb, {
+  customer: "रमेश",
+  newPaidPaise: 8000,
+  rawUtterance: "nahi, Ramesh ne 100 nahi 80 rupaye diye the",
+});
+assert.equal(fixedPayment.originalEntryId, originalPayment.entryId);
+assert.equal(fixedPayment.kind, "payment");
+assert.equal(fixedPayment.totalPaise, 8000);
+assert.equal(fixedPayment.paidPaise, 0);
+assert.equal(fixedPayment.balancePaise, 10000);
+const oldPaymentRow = payFixDb
+  .prepare("SELECT status FROM entries WHERE id = ?")
+  .get(originalPayment.entryId) as unknown as { status: string };
+assert.equal(oldPaymentRow.status, "corrected");
+const fixedPaymentRow = payFixDb
+  .prepare("SELECT status, reverses_entry_id, kind, amount_paise FROM entries WHERE id = ?")
+  .get(fixedPayment.newEntryId) as unknown as {
+  status: string;
+  reverses_entry_id: number | null;
+  kind: string;
+  amount_paise: number;
+};
+assert.equal(fixedPaymentRow.status, "active");
+assert.equal(fixedPaymentRow.reverses_entry_id, originalPayment.entryId);
+assert.equal(fixedPaymentRow.kind, "payment");
+assert.equal(fixedPaymentRow.amount_paise, 8000);
+payFixDb.close();
+
+// multi-name lookups resolve cross-script names and report unknown entries without throwing
+const multiDb = openDb(":memory:");
+seedIfEmpty(multiDb);
+addCreditEntry(multiDb, {
+  customer: "रमेश",
+  items: [{ name: "आटा", qty: 2, unit: "kg" }],
+  totalPaise: 18000,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+recordPayment(multiDb, "रमेश", 10000, "test");
+addCreditEntry(multiDb, {
+  customer: "सुनीता",
+  items: [{ name: "चीनी", qty: 2, unit: "kg" }],
+  totalPaise: 9000,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const udhaarLatin = getUdhaarFor(multiDb, ["Ramesh", "Sunita"]);
+assert.equal(udhaarLatin.totalPaise, 17000);
+assert.equal(udhaarLatin.rows.length, 2);
+assert.deepEqual(udhaarLatin.rows[0], { name: "रमेश", balancePaise: 8000, found: true });
+assert.deepEqual(udhaarLatin.rows[1], { name: "सुनीता", balancePaise: 9000, found: true });
+assert.deepEqual(udhaarLatin, getUdhaarFor(multiDb, ["रमेश", "सुनीता"]));
+assert.deepEqual(getUdhaarFor(multiDb, ["रमेश", "Nobody"]), {
+  totalPaise: 8000,
+  rows: [
+    { name: "रमेश", balancePaise: 8000, found: true },
+    { name: "Nobody", balancePaise: 0, found: false },
+  ],
+});
+const stockFor = getStockFor(multiDb, ["आटा", "tel"]);
+assert.equal(stockFor.length, 2);
+assert.deepEqual(stockFor[0], { name: "Flour", stock: { name: "Flour", unit: "kg", qty: 18, price_paise: 4200 } });
+assert.deepEqual(stockFor[1], { name: "Oil", stock: { name: "Oil", unit: "litre", qty: 12, price_paise: 14000 } });
+assert.deepEqual(getStockFor(multiDb, ["mystery"]), [{ name: "mystery", stock: null }]);
+multiDb.close();
 
 console.log("ledger check ok");
 db.close();

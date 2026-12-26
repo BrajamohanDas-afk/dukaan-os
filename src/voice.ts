@@ -161,6 +161,97 @@ export async function translateText(apiKey: string, text: string, targetLanguage
   return translated;
 }
 
+export const RESPONSE_LANGUAGE_CODES = [
+  "en-IN",
+  "hi-IN",
+  "bn-IN",
+  "gu-IN",
+  "kn-IN",
+  "ml-IN",
+  "mr-IN",
+  "pa-IN",
+  "ta-IN",
+  "te-IN",
+  "or-IN",
+] as const;
+
+export type ResponseLanguageCode = (typeof RESPONSE_LANGUAGE_CODES)[number];
+
+export function isResponseLanguage(value: string): value is ResponseLanguageCode {
+  return (RESPONSE_LANGUAGE_CODES as readonly string[]).includes(value);
+}
+
+const NATIVE_SCRIPT_RANGES: ReadonlyArray<{
+  code: ResponseLanguageCode;
+  ranges: ReadonlyArray<readonly [number, number]>;
+}> = [
+  { code: "hi-IN", ranges: [[0x0900, 0x097f], [0xa8e0, 0xa8ff]] },
+  { code: "bn-IN", ranges: [[0x0980, 0x09ff]] },
+  { code: "pa-IN", ranges: [[0x0a00, 0x0a7f]] },
+  { code: "gu-IN", ranges: [[0x0a80, 0x0aff]] },
+  { code: "or-IN", ranges: [[0x0b00, 0x0b7f]] },
+  { code: "ta-IN", ranges: [[0x0b80, 0x0bff]] },
+  { code: "te-IN", ranges: [[0x0c00, 0x0c7f]] },
+  { code: "kn-IN", ranges: [[0x0c80, 0x0cff]] },
+  { code: "ml-IN", ranges: [[0x0d00, 0x0d7f]] },
+];
+
+function nativeScriptLanguage(transcript: string): ResponseLanguageCode | null {
+  for (const char of transcript) {
+    const codePoint = char.codePointAt(0);
+    if (codePoint === undefined) continue;
+    // Danda and double danda are shared punctuation, not script evidence.
+    if (codePoint === 0x0964 || codePoint === 0x0965) continue;
+    for (const { code, ranges } of NATIVE_SCRIPT_RANGES) {
+      for (const [lo, hi] of ranges) {
+        if (codePoint >= lo && codePoint <= hi) return code;
+      }
+    }
+  }
+  return null;
+}
+
+// Function/verb markers only: Hindi nouns such as khata/udhaar/hisaab and English
+// verbs such as add/purchase must not flip an English sentence to hi-IN.
+const HINGLISH_MARKERS: Readonly<Record<string, true>> = {
+  ke: true, ki: true, ka: true, ko: true, mein: true, me: true, se: true, aur: true,
+  hai: true, hain: true, ho: true, hua: true, hui: true, nahi: true, nahin: true,
+  na: true, haan: true, ji: true, karo: true, kar: true, karna: true, kardo: true,
+  likh: true, likho: true, likhna: true, do: true, de: true, deo: true, diya: true,
+  diye: true, dii: true, dijiye: true, batao: true, bata: true, bataiye: true,
+  kitna: true, kitne: true, kitni: true, kahan: true, bacha: true, bache: true,
+  chahiye: true, lao: true, laao: true, daal: true, daalo: true, jod: true,
+  jodo: true, bech: true, becha: true,
+};
+
+export function resolveResponseLanguage(
+  transcript: string,
+  sttLanguage: string | null,
+  requested: string | null,
+  sticky: string | null,
+): string {
+  void sttLanguage;
+  const requestedCode = requested?.trim() ?? "";
+  if (isResponseLanguage(requestedCode)) return requestedCode;
+
+  const trimmed = transcript.trim();
+  const stickyCode = sticky?.trim() ?? "";
+  const stickySupported = isResponseLanguage(stickyCode);
+  if (trimmed.length === 0) return stickySupported ? stickyCode : "en-IN";
+
+  const short = trimmed.length <= 14 || trimmed.split(/\s+/).length <= 2;
+  if (short && stickySupported) return stickyCode;
+
+  const native = nativeScriptLanguage(trimmed);
+  if (native !== null) return native;
+
+  const words = trimmed.toLowerCase().match(/[a-z]+/g) ?? [];
+  for (const word of words) {
+    if (HINGLISH_MARKERS[word] === true) return "hi-IN";
+  }
+  return "en-IN";
+}
+
 export async function synthesize(
   apiKey: string,
   text: string,

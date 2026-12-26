@@ -9,18 +9,21 @@ import {
   getCustomerLedger,
   getDailySummary,
   getStock,
+  getStockFor,
   getUdhaar,
+  getUdhaarFor,
   recordPayment,
   recordStockIn,
   type CorrectEntryInput,
   type ItemInput,
 } from "./db.ts";
-import { classifyIntent, synthesize } from "./voice.ts";
+import { classifyIntent, resolveResponseLanguage, synthesize } from "./voice.ts";
 
 const SARVAM_BASE = "https://api.sarvam.ai";
 const CHAT_MODEL = "sarvam-105b-conversations";
 const STT_MODEL = "saaras:v4";
-export const FALLBACK_CONFIRMATION = "Sorry, I did not catch that. Please say it again.";
+export const FALLBACK_CONFIRMATION =
+  "I could not do that. I can record a sale or payment, update stock, or check udhaar and stock. Please say it again.";
 
 const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call exactly one tool:
 - add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_paise and paid_paise are in paise; omit both when no price was spoken, the server prices items from the catalog.
@@ -34,6 +37,10 @@ const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shop
 - get_daily_summary: today's totals (entries, udhaar, cash received).
 Convert rupees to paise: rupees * 100.
 The utterance may be in any language; the server speaks the confirmation, so tool arguments stay in English.
+- When the utterance asks about several customers or items, pass every mentioned name in the customers or items array, not just the first.
+- When fixing a payment amount, use correct_last_entry with the customer and the corrected amount in new_amount_paise (new_paid_paise is also accepted, but prefer new_amount_paise).
+- When the requested quantity is more than the available stock, still call add_credit_entry so the ledger refuses it with the exact available quantity.
+- Never answer from general knowledge: always call a tool, or call no tool if the utterance is unclear or unrelated to khata or stock.
 A bare item with a quantity and no verb or question is not a sale; call no tool if the utterance is unclear or unrelated to khata or stock.`;
 
 const TOOLS = [
@@ -114,11 +121,16 @@ const TOOLS = [
     type: "function",
     function: {
       name: "get_udhaar",
-      description: "Check pending udhaar: for one customer if named, otherwise the whole khata.",
+      description: "Check pending udhaar: for named customers, otherwise the whole khata. When a question names several customers, fill customers with every name.",
       parameters: {
         type: "object",
         properties: {
           customer: { type: "string", description: "Customer name, if one was named" },
+          customers: {
+            type: "array",
+            items: { type: "string" },
+            description: "All customer names mentioned, when more than one is asked about",
+          },
         },
       },
     },
@@ -127,13 +139,18 @@ const TOOLS = [
     type: "function",
     function: {
       name: "get_customer_ledger",
-      description: "Check one customer's recent khata entries and pending balance.",
+      description: "Check recent khata entries and pending balance for one or more named customers.",
       parameters: {
         type: "object",
         properties: {
           customer: { type: "string", description: "Customer name" },
+          customers: {
+            type: "array",
+            items: { type: "string" },
+            description: "All customer names mentioned, when more than one is asked about",
+          },
         },
-        required: ["customer"],
+        anyOf: [{ required: ["customer"] }, { required: ["customers"] }],
       },
     },
   },
@@ -141,11 +158,16 @@ const TOOLS = [
     type: "function",
     function: {
       name: "get_stock",
-      description: "Check stock: for one item if named, otherwise all items.",
+      description: "Check stock: for named items, otherwise all items. When a question names several items, fill items with every name.",
       parameters: {
         type: "object",
         properties: {
           item: { type: "string", description: "Item name, if one was named" },
+          items: {
+            type: "array",
+            items: { type: "string" },
+            description: "All item names mentioned, when more than one is asked about",
+          },
         },
       },
     },
@@ -225,6 +247,7 @@ interface ToolMeta {
 export interface VoiceResult {
   transcript: string;
   language_code: string | null;
+  stt_language_code: string | null;
   intent: string | null;
   tool: ToolMeta | null;
   confirmation: string;
@@ -293,6 +316,22 @@ const YES_TOKENS = [
   "ঠিক আছে",
   "होय",
   "हो जाओ",
+  "હા",
+  "હાં",
+  "હા જી",
+  "જી",
+  "ઠીક છે",
+  "સરી",
+  "હાઉ",
+  "ਹਾਂ",
+  "ਜੀ",
+  "ਠੀਕ ਹੈ",
+  "ಹೌದು",
+  "ಸರಿ",
+  "അതെ",
+  "ശരി",
+  "ହଁ",
+  "ଠିକ୍",
 ].sort((a, b) => b.length - a.length);
 const NO_TOKENS = [
   "no",
@@ -314,6 +353,18 @@ const NO_TOKENS = [
   "না",
   "নয়",
   "नको",
+  "ના",
+  "નહીં",
+  "નહી",
+  "રદ કરો",
+  "ਨਹੀਂ",
+  "ਰੱਦ",
+  "ಇಲ್ಲ",
+  "ಬೇಡ",
+  "ഇല്ല",
+  "വേണ്ട",
+  "ନା",
+  "ନାହିଁ",
 ].sort((a, b) => b.length - a.length);
 const TOKEN_BOUNDARY_RE = /[\s,.!।;\-]/;
 const WRITE_TOOLS: Record<string, true> = {
@@ -325,6 +376,7 @@ const WRITE_TOOLS: Record<string, true> = {
 };
 
 let pending: PendingConfirmation | null = null;
+let stickyLanguage: string | null = null;
 const recentWrites = new Map<string, IdempotencyEntry>();
 
 function startsWithToken(normalized: string, tokens: readonly string[]): boolean {
@@ -412,6 +464,31 @@ function asOptionalItems(value: unknown): ItemInput[] | undefined {
   return asItems(value);
 }
 
+function asOptionalNameList(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`bad ${field}`);
+  const names: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") throw new Error(`bad ${field}`);
+    const name = entry.trim();
+    if (name !== "") names.push(name);
+  }
+  return names;
+}
+
+function uniqueNames(names: readonly string[], resolve: (name: string) => string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of names) {
+    const display = resolve(raw);
+    const key = display.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(display);
+  }
+  return result;
+}
+
 function parseArgs(raw: string): Record<string, unknown> {
   if (raw.trim() === "") return {};
   const value: unknown = JSON.parse(raw);
@@ -495,37 +572,96 @@ function runCorrectLastEntry(db: DatabaseSync, args: Record<string, unknown>, tr
 
 function runGetUdhaar(db: DatabaseSync, args: Record<string, unknown>): string {
   const customer = asOptionalString(args.customer, "customer");
-  const result = getUdhaar(db, customer);
-  if (customer !== undefined) {
-    const row = result.rows[0];
-    return `${row?.name ?? customer} has ${rupees(result.totalPaise)} pending.`;
+  const requested = [
+    ...(customer !== undefined ? [customer] : []),
+    ...asOptionalNameList(args.customers, "customers"),
+  ];
+  const names = uniqueNames(requested, (name) => findCustomerByName(db, name)?.name ?? name);
+  if (names.length === 0) {
+    const result = getUdhaar(db);
+    if (result.totalPaise <= 0) return "No udhaar pending right now.";
+    const top = result.rows
+      .filter((row) => row.balance_paise > 0)
+      .slice(0, 3)
+      .map((row) => `${row.name} ${rupees(row.balance_paise)}`);
+    const list = top.length > 0 ? ` ${top.join(", ")}.` : "";
+    return `Total udhaar pending ${rupees(result.totalPaise)}.${list}`;
   }
-  if (result.totalPaise <= 0) return "No udhaar pending right now.";
-  const top = result.rows
-    .filter((row) => row.balance_paise > 0)
-    .slice(0, 3)
-    .map((row) => `${row.name} ${rupees(row.balance_paise)}`);
-  const list = top.length > 0 ? ` ${top.join(", ")}.` : "";
-  return `Total udhaar pending ${rupees(result.totalPaise)}.${list}`;
+  const result = getUdhaarFor(db, names);
+  if (names.length === 1) {
+    const row = result.rows[0];
+    const name = row?.name ?? names[0]!;
+    if (row === undefined || !row.found) return `No customer named ${name} in the khata.`;
+    return `${name} has ${rupees(row.balancePaise)} pending.`;
+  }
+  const parts = result.rows.map((row) =>
+    row.found ? `${row.name} ${rupees(row.balancePaise)}` : `${row.name} has no khata yet`,
+  );
+  return `${parts.join("; ")}. Total ${rupees(result.totalPaise)} pending.`;
 }
 
 function runGetCustomerLedger(db: DatabaseSync, args: Record<string, unknown>): string {
-  const customer = asString(args.customer, "customer");
-  const result = getCustomerLedger(db, customer);
-  const base = `${result.name} has ${rupees(result.balancePaise)} pending.`;
-  const first = result.entries[0];
-  if (first === undefined) return base;
-  const count = result.entries.length === 1 ? "1 recent entry" : `${result.entries.length} recent entries`;
-  const status = first.status === "corrected" ? " (corrected)" : "";
-  return `${base} ${count}. Recent: ${first.kind} ${rupees(first.amountPaise)}${status}.`;
+  const customer = asOptionalString(args.customer, "customer");
+  const requested = [
+    ...(customer !== undefined ? [customer] : []),
+    ...asOptionalNameList(args.customers, "customers"),
+  ];
+  const names = uniqueNames(requested, (name) => findCustomerByName(db, name)?.name ?? name);
+  if (names.length === 0) return FALLBACK_CONFIRMATION;
+  if (names.length === 1) {
+    const result = getCustomerLedger(db, names[0]!);
+    const base = `${result.name} has ${rupees(result.balancePaise)} pending.`;
+    const first = result.entries[0];
+    if (first === undefined) return base;
+    const count = result.entries.length === 1 ? "1 recent entry" : `${result.entries.length} recent entries`;
+    const status = first.status === "corrected" ? " (corrected)" : "";
+    return `${base} ${count}. Recent: ${first.kind} ${rupees(first.amountPaise)}${status}.`;
+  }
+  const parts = names.map((name) => {
+    const result = getCustomerLedger(db, name);
+    const base = `${result.name} has ${rupees(result.balancePaise)} pending.`;
+    const first = result.entries[0];
+    if (first === undefined) return base;
+    const count = result.entries.length === 1 ? "1 recent entry" : `${result.entries.length} recent entries`;
+    return `${base} ${count}.`;
+  });
+  return parts.join(" ");
 }
 
 function runGetStock(db: DatabaseSync, args: Record<string, unknown>): string {
   const item = asOptionalString(args.item, "item");
-  const rows = getStock(db, item);
-  if (rows.length === 0) return item !== undefined ? `${item} not found in stock.` : "Stock is empty.";
-  const parts = rows.map((row) => `${row.name} ${row.qty} ${row.unit}`);
-  return `${parts.join(", ")} left.`;
+  const requested = [
+    ...(item !== undefined ? [item] : []),
+    ...asOptionalNameList(args.items, "items"),
+  ];
+  const names = uniqueNames(requested, (name) => findItemStock(db, name)?.name ?? name);
+  if (names.length === 0) {
+    const rows = getStock(db);
+    if (rows.length === 0) return "Stock is empty.";
+    const parts = rows.map((row) => `${row.name} ${row.qty} ${row.unit}`);
+    return `${parts.join(", ")} left.`;
+  }
+  if (names.length === 1) {
+    const name = names[0]!;
+    const rows = getStock(db, name);
+    if (rows.length === 0) return `${name} not found in stock.`;
+    const row = rows[0]!;
+    return `${row.name} ${row.qty} ${row.unit} left.`;
+  }
+  const results = getStockFor(db, names);
+  const found: string[] = [];
+  const missing: string[] = [];
+  for (const entry of results) {
+    if (entry.stock === null || entry.stock === undefined) {
+      missing.push(`${entry.name} not found in stock`);
+    } else {
+      found.push(`${entry.stock.name} ${entry.stock.qty} ${entry.stock.unit}`);
+    }
+  }
+  const segments: string[] = [];
+  if (found.length > 0) segments.push(`${found.join(", ")} left`);
+  segments.push(...missing);
+  return `${segments.join(", ")}.`;
 }
 
 function runRecordStockIn(db: DatabaseSync, args: Record<string, unknown>, transcript: string): string {
@@ -751,7 +887,12 @@ function executeTool(db: DatabaseSync, name: string, rawArgs: string, transcript
   return { confirmation: runTool(db, name, rawArgs, transcript), duplicate: false };
 }
 
-export async function handleUtterance(db: DatabaseSync, apiKey: string, audio: Buffer): Promise<VoiceResult> {
+export async function handleUtterance(
+  db: DatabaseSync,
+  apiKey: string,
+  audio: Buffer,
+  requestedLanguage?: string | null,
+): Promise<VoiceResult> {
   const sttStart = performance.now();
   const form = new FormData();
   form.append("file", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "utterance.wav");
@@ -761,6 +902,8 @@ export async function handleUtterance(db: DatabaseSync, apiKey: string, audio: B
   const sttMs = Math.round(performance.now() - sttStart);
   const languageCode = stt.language_code ?? null;
   const transcript = stt.transcript.trim();
+  const responseLanguage = resolveResponseLanguage(transcript, languageCode, requestedLanguage ?? null, stickyLanguage);
+  if (transcript !== "") stickyLanguage = responseLanguage;
 
   let confirmation = FALLBACK_CONFIRMATION;
   let tool: ToolMeta | null = null;
@@ -842,12 +985,13 @@ export async function handleUtterance(db: DatabaseSync, apiKey: string, audio: B
   }
 
   const ttsStart = performance.now();
-  const speech = await synthesize(apiKey, confirmation, languageCode);
+  const speech = await synthesize(apiKey, confirmation, responseLanguage);
   const ttsMs = Math.round(performance.now() - ttsStart);
 
   return {
     transcript,
-    language_code: languageCode,
+    language_code: responseLanguage,
+    stt_language_code: languageCode,
     intent,
     tool,
     confirmation,

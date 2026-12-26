@@ -269,6 +269,22 @@ export interface UdhaarResult {
   rows: LedgerCustomer[];
 }
 
+export interface UdhaarNameRow {
+  name: string;
+  balancePaise: number;
+  found: boolean;
+}
+
+export interface UdhaarNamesResult {
+  totalPaise: number;
+  rows: UdhaarNameRow[];
+}
+
+export interface StockNameRow {
+  name: string;
+  stock: StockRow | null;
+}
+
 export interface CustomerRow {
   id: number;
   name: string;
@@ -628,6 +644,18 @@ export function getUdhaar(db: DatabaseSync, customer?: string): UdhaarResult {
   return { totalPaise: balance, rows: [{ name, balance_paise: balance }] };
 }
 
+export function getUdhaarFor(db: DatabaseSync, names: string[]): UdhaarNamesResult {
+  let totalPaise = 0;
+  const rows = names.map((raw): UdhaarNameRow => {
+    const match = findCustomer(db, raw);
+    if (!match) return { name: raw.trim(), balancePaise: 0, found: false };
+    const balancePaise = customerBalance(db, match.id);
+    totalPaise += balancePaise;
+    return { name: match.name, balancePaise, found: true };
+  });
+  return { totalPaise, rows };
+}
+
 export function catalogTotal(db: DatabaseSync, items: ItemInput[]): number | null {
   let total = 0;
   for (const item of items) {
@@ -645,6 +673,17 @@ export function getStock(db: DatabaseSync, item?: string): StockRow[] {
   const row = findItem(db, item);
   if (!row) return [];
   return [{ name: row.name, unit: row.unit, qty: row.stock_qty, price_paise: row.price_paise }];
+}
+
+export function getStockFor(db: DatabaseSync, names: string[]): StockNameRow[] {
+  return names.map((raw) => {
+    const row = findItem(db, raw);
+    if (!row) return { name: raw.trim(), stock: null };
+    return {
+      name: row.name,
+      stock: { name: row.name, unit: row.unit, qty: row.stock_qty, price_paise: row.price_paise },
+    };
+  });
 }
 
 export function findItemStock(db: DatabaseSync, name: string): StockRow | null {
@@ -744,7 +783,7 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
     let resultPaid: number;
 
     if (original.kind === "payment") {
-      const amount = input.newAmountPaise ?? input.newTotalPaise ?? original.amount_paise;
+      const amount = input.newAmountPaise ?? input.newPaidPaise ?? input.newTotalPaise ?? original.amount_paise;
       if (!Number.isInteger(amount) || amount <= 0) throw new Error("bad_args");
       const info = db
         .prepare(

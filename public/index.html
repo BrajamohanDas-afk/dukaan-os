@@ -20,6 +20,8 @@
   .confirm { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-height: 44px; font-size: 16px; }
   .confirm:empty { display: none; }
   .foot { font-size: 12.5px; color: var(--mute); margin: 0; }
+  .voice-head { display: flex; align-items: center; gap: 10px; }
+  #lang { margin-left: auto; font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
   #talk { padding: 14px 18px; font-size: 16px; font-weight: 600; border-radius: 10px; border: 2px solid var(--ink); background: var(--ink); color: #fff; cursor: pointer; touch-action: none; user-select: none; }
   #talk.on { background: var(--warn); border-color: var(--warn); }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
@@ -41,7 +43,23 @@
 </header>
 <main>
   <section aria-label="Voice input">
-    <h2>Voice</h2>
+    <div class="voice-head">
+      <h2>Voice</h2>
+      <select id="lang" aria-label="Response language">
+        <option value="auto">Auto</option>
+        <option value="hi-IN">Hindi</option>
+        <option value="en-IN">English</option>
+        <option value="ta-IN">Tamil</option>
+        <option value="te-IN">Telugu</option>
+        <option value="bn-IN">Bengali</option>
+        <option value="mr-IN">Marathi</option>
+        <option value="gu-IN">Gujarati</option>
+        <option value="kn-IN">Kannada</option>
+        <option value="ml-IN">Malayalam</option>
+        <option value="pa-IN">Punjabi</option>
+        <option value="or-IN">Odia</option>
+      </select>
+    </div>
     <button id="talk" type="button">Hold to talk</button>
     <div class="transcript" id="transcript" aria-live="polite">Hold the button, speak, then release.</div>
     <div class="confirm" id="confirm" aria-live="polite"></div>
@@ -60,6 +78,15 @@
   const $ = (id) => document.getElementById(id);
   const SAMPLE_RATE = 16000;
   const IDLE_LABEL = "Hold to talk";
+  const LANG_KEY = "dukaan.lang";
+  const langSelect = $("lang");
+  try {
+    const savedLang = localStorage.getItem(LANG_KEY);
+    if (savedLang && [...langSelect.options].some((o) => o.value === savedLang)) langSelect.value = savedLang;
+  } catch {}
+  langSelect.addEventListener("change", () => {
+    try { localStorage.setItem(LANG_KEY, langSelect.value); } catch {}
+  });
 
   const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
   function rupees(paise) {
@@ -162,13 +189,13 @@
     }
     $("transcript").textContent = "Thinking…";
     try {
-      const res = await fetch("/api/voice", { method: "POST", headers: { "content-type": "audio/wav" }, body: blob });
+      const res = await fetch("/api/voice?language=" + encodeURIComponent(langSelect.value), { method: "POST", headers: { "content-type": "audio/wav" }, body: blob });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || data.error || "HTTP " + res.status);
       $("transcript").textContent = data.transcript || "(empty)";
       $("confirm").textContent = data.confirmation || "";
       const t = data.timings || {};
-      $("meta").textContent = `STT ${t.stt_ms} ms · chat ${t.chat_ms} ms · DB ${t.db_ms} ms · TTS ${t.tts_ms} ms` + (data.tool ? ` · ${data.tool.name}` : "");
+      $("meta").textContent = `STT ${t.stt_ms} ms · chat ${t.chat_ms} ms · DB ${t.db_ms} ms · TTS ${t.tts_ms} ms` + (data.tool ? ` · ${data.tool.name}` : "") + (data.language_code ? ` · lang ${data.language_code}` : "");
       if (data.audio_base64) new Audio("data:audio/wav;base64," + data.audio_base64).play().catch(() => {});
       refresh();
     } catch (err) {

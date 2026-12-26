@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join, resolve, sep } from "node:path";
 import { handleUtterance } from "./agent.ts";
 import { DB_PATH, ledgerSnapshot, openDb, seedIfEmpty } from "./db.ts";
+import { isResponseLanguage } from "./voice.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dirname, "..", "public");
 const PORT = Number(process.env.PORT ?? "3000");
@@ -74,7 +75,9 @@ const server = createServer(async (req, res) => {
         sendJson(res, { error: "empty_audio" }, 400);
         return;
       }
-      const result = await handleUtterance(db, API_KEY, audio);
+      const rawLanguage = url.searchParams.get("language")?.trim() ?? "";
+      const language = isResponseLanguage(rawLanguage) ? rawLanguage : null;
+      const result = await handleUtterance(db, API_KEY, audio, language);
       sendJson(res, result, 200);
     } catch (error) {
       sendJson(res, { error: "voice_failed", message: error instanceof Error ? error.message : String(error) }, 500);
