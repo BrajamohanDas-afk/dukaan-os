@@ -1,5 +1,21 @@
 import assert from "node:assert/strict";
-import { addCreditEntry, catalogTotal, getStock, getUdhaar, openDb, recordPayment, seedIfEmpty } from "../src/db.ts";
+import {
+  addCreditEntry,
+  adjustStock,
+  catalogTotal,
+  correctLastEntry,
+  customerKey,
+  findCustomerByName,
+  findItemStock,
+  getCustomerLedger,
+  getDailySummary,
+  getStock,
+  getUdhaar,
+  openDb,
+  recordPayment,
+  recordStockIn,
+  seedIfEmpty,
+} from "../src/db.ts";
 
 const db = openDb(":memory:");
 seedIfEmpty(db);
@@ -50,6 +66,403 @@ const legacySale = addCreditEntry(legacy, {
 assert.equal(legacySale.balancePaise, 4200);
 assert.equal(getStock(legacy, "aata")[0]?.qty, 19);
 legacy.close();
+
+// unknown_product sale does not auto-create the item, entry, or customer
+const fresh = openDb(":memory:");
+seedIfEmpty(fresh);
+assert.throws(
+  () =>
+    addCreditEntry(fresh, {
+      customer: "Mystery",
+      items: [{ name: "mystery", qty: 1, unit: "kg" }],
+      totalPaise: 1000,
+      paidPaise: 0,
+      rawUtterance: "test",
+    }),
+  /unknown_product:mystery/,
+);
+assert.equal(findItemStock(fresh, "mystery"), null);
+assert.equal(findCustomerByName(fresh, "Mystery"), null);
+
+// insufficient stock guard
+assert.throws(
+  () =>
+    addCreditEntry(fresh, {
+      customer: "Ravi",
+      items: [{ name: "Flour", qty: 21, unit: "kg" }],
+      totalPaise: 88200,
+      paidPaise: 0,
+      rawUtterance: "test",
+    }),
+  /insufficient_stock:Flour:20:kg/,
+);
+assert.equal(findItemStock(fresh, "Flour")?.qty, 20);
+assert.equal(findCustomerByName(fresh, "Ravi"), null);
+
+// bad_args validation on addCreditEntry
+assert.throws(
+  () =>
+    addCreditEntry(fresh, {
+      customer: "X",
+      items: [{ name: "Flour", qty: 1, unit: "kg" }],
+      totalPaise: 0,
+      paidPaise: 0,
+      rawUtterance: "test",
+    }),
+  /bad_args/,
+);
+assert.throws(
+  () =>
+    addCreditEntry(fresh, {
+      customer: "X",
+      items: [{ name: "Flour", qty: 1, unit: "kg" }],
+      totalPaise: 100,
+      paidPaise: 200,
+      rawUtterance: "test",
+    }),
+  /bad_args/,
+);
+
+// stock-in: existing item and new product
+const stockInExisting = recordStockIn(fresh, {
+  item: "आटा",
+  qty: 5,
+  unit: "kg",
+  unitPricePaise: 4300,
+  rawUtterance: "5 kg atta aaya",
+});
+assert.deepEqual(stockInExisting, { name: "Flour", unit: "kg", qty: 25, pricePaise: 4300 });
+const stockInNew = recordStockIn(fresh, {
+  item: "Ghee",
+  qty: 4,
+  unit: "kg",
+  unitPricePaise: 60000,
+  rawUtterance: "4 kg ghee aaya",
+});
+assert.deepEqual(stockInNew, { name: "Ghee", unit: "kg", qty: 4, pricePaise: 60000 });
+assert.equal(findItemStock(fresh, "ghee")?.qty, 4);
+assert.equal(findItemStock(fresh, "ghee")?.price_paise, 60000);
+const stockInNewNoPrice = recordStockIn(fresh, {
+  item: "Masala",
+  qty: 2,
+  unit: "pack",
+  unitPricePaise: null,
+  rawUtterance: "2 masala aaya",
+});
+assert.deepEqual(stockInNewNoPrice, { name: "Masala", unit: "pack", qty: 2, pricePaise: 0 });
+const movements = fresh
+  .prepare("SELECT delta_qty, reason FROM stock_movements ORDER BY id ASC")
+  .all() as unknown as { delta_qty: number; reason: string }[];
+assert.equal(movements.length, 3);
+assert.equal(movements[0]?.delta_qty, 5);
+assert.equal(movements[0]?.reason, "stock_in: 5 kg atta aaya");
+fresh.close();
+
+// stock adjustment with delta and negative guard
+const adjustDb = openDb(":memory:");
+seedIfEmpty(adjustDb);
+assert.deepEqual(adjustStock(adjustDb, "Rice", 2, "found extra bags"), {
+  name: "Rice",
+  unit: "kg",
+  qty: 27,
+  pricePaise: 5500,
+});
+assert.equal(adjustStock(adjustDb, "rice", -5, "damaged bags").qty, 22);
+assert.throws(() => adjustStock(adjustDb, "Rice", -23, "too much"), /negative_stock:Rice:22:kg/);
+assert.equal(findItemStock(adjustDb, "Rice")?.qty, 22);
+assert.throws(() => adjustStock(adjustDb, "unicorn", 1, "nope"), /unknown_product:unicorn/);
+adjustDb.close();
+
+// correcting the last credit entry: stock restore/re-deduct, audit trail, balance
+const corr = openDb(":memory:");
+seedIfEmpty(corr);
+const corrSale = addCreditEntry(corr, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 2, unit: "kg" }],
+  totalPaise: 8400,
+  paidPaise: 0,
+  rawUtterance: "2 kg atta",
+});
+assert.equal(corrSale.balancePaise, 8400);
+assert.equal(findItemStock(corr, "Flour")?.qty, 18);
+const corrected = correctLastEntry(corr, {
+  newTotalPaise: 7000,
+  newItems: [{ name: "Flour", qty: 1, unit: "kg" }],
+  rawUtterance: "nahi 70 nahi 84",
+});
+assert.equal(corrected.originalEntryId, corrSale.entryId);
+assert.notEqual(corrected.newEntryId, corrSale.entryId);
+assert.equal(corrected.customer, "Ramesh");
+assert.equal(corrected.kind, "credit");
+assert.equal(corrected.totalPaise, 7000);
+assert.equal(corrected.paidPaise, 0);
+assert.equal(corrected.balancePaise, 7000);
+assert.equal(findItemStock(corr, "Flour")?.qty, 19);
+const originalRow = corr
+  .prepare("SELECT status FROM entries WHERE id = ?")
+  .get(corrSale.entryId) as unknown as { status: string };
+assert.equal(originalRow.status, "corrected");
+const newRow = corr
+  .prepare("SELECT status, reverses_entry_id, paid_paise, amount_paise FROM entries WHERE id = ?")
+  .get(corrected.newEntryId) as unknown as {
+  status: string;
+  reverses_entry_id: number | null;
+  paid_paise: number;
+  amount_paise: number;
+};
+assert.equal(newRow.status, "active");
+assert.equal(newRow.reverses_entry_id, corrSale.entryId);
+assert.equal(newRow.amount_paise, 7000);
+
+// customer ledger
+const ledger = getCustomerLedger(corr, "ramesh");
+assert.equal(ledger.name, "Ramesh");
+assert.equal(ledger.balancePaise, 7000);
+assert.equal(ledger.entries.length, 2);
+assert.equal(ledger.entries[0]?.id, corrected.newEntryId);
+assert.equal(ledger.entries[0]?.kind, "credit");
+assert.equal(ledger.entries[0]?.amountPaise, 7000);
+assert.equal(ledger.entries[0]?.status, "active");
+assert.equal(typeof ledger.entries[0]?.date, "string");
+assert.equal(ledger.entries[1]?.id, corrSale.entryId);
+assert.equal(ledger.entries[1]?.status, "corrected");
+assert.deepEqual(getCustomerLedger(corr, "nobody"), { name: "nobody", balancePaise: 0, entries: [] });
+
+// correcting the last payment entry
+const corrPay = recordPayment(corr, "Ramesh", 3000, "3000 mila");
+assert.equal(corrPay.balancePaise, 4000);
+const correctedPay = correctLastEntry(corr, { newAmountPaise: 2500, rawUtterance: "nahi 25 nahi 30" });
+assert.equal(correctedPay.originalEntryId, corrPay.entryId);
+assert.equal(correctedPay.kind, "payment");
+assert.equal(correctedPay.totalPaise, 2500);
+assert.equal(correctedPay.paidPaise, 0);
+assert.equal(correctedPay.balancePaise, 4500);
+const oldPayRow = corr.prepare("SELECT status FROM entries WHERE id = ?").get(corrPay.entryId) as unknown as { status: string };
+assert.equal(oldPayRow.status, "corrected");
+const newPayRow = corr
+  .prepare("SELECT reverses_entry_id, kind FROM entries WHERE id = ?")
+  .get(correctedPay.newEntryId) as unknown as { reverses_entry_id: number | null; kind: string };
+assert.equal(newPayRow.reverses_entry_id, corrPay.entryId);
+assert.equal(newPayRow.kind, "payment");
+corr.close();
+
+// correction guards and rollback
+const guardDb = openDb(":memory:");
+seedIfEmpty(guardDb);
+addCreditEntry(guardDb, {
+  customer: "Sita",
+  items: [{ name: "Rice", qty: 5, unit: "kg" }],
+  totalPaise: 27500,
+  paidPaise: 0,
+  rawUtterance: "5 kg chawal",
+});
+assert.throws(
+  () => correctLastEntry(guardDb, { newItems: [{ name: "Rice", qty: 999, unit: "kg" }], rawUtterance: "bad" }),
+  /insufficient_stock:Rice:25:kg/,
+);
+assert.throws(
+  () => correctLastEntry(guardDb, { newItems: [{ name: "mystery", qty: 1, unit: "kg" }], rawUtterance: "bad" }),
+  /unknown_product:mystery/,
+);
+assert.throws(() => correctLastEntry(guardDb, { newTotalPaise: 0, rawUtterance: "bad" }), /bad_args/);
+assert.throws(() => correctLastEntry(guardDb, { newTotalPaise: 1000, newPaidPaise: 2000, rawUtterance: "bad" }), /bad_args/);
+assert.throws(() => correctLastEntry(guardDb, { customer: "nobody", rawUtterance: "bad" }), /no_entry/);
+const guardRow = guardDb
+  .prepare("SELECT status, amount_paise FROM entries WHERE id = 1")
+  .get() as unknown as { status: string; amount_paise: number };
+assert.equal(guardRow.status, "active");
+assert.equal(guardRow.amount_paise, 27500);
+assert.equal(findItemStock(guardDb, "Rice")?.qty, 20);
+guardDb.close();
+const emptyDb = openDb(":memory:");
+assert.throws(() => correctLastEntry(emptyDb, { rawUtterance: "bad" }), /no_entry/);
+emptyDb.close();
+
+// daily summary counts today's active entries
+const dailyDb = openDb(":memory:");
+seedIfEmpty(dailyDb);
+addCreditEntry(dailyDb, {
+  customer: "A",
+  items: [{ name: "Rice", qty: 1, unit: "kg" }],
+  totalPaise: 5500,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+addCreditEntry(dailyDb, {
+  customer: "B",
+  items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+  totalPaise: 9000,
+  paidPaise: 4000,
+  rawUtterance: "test",
+});
+recordPayment(dailyDb, "A", 2000, "test");
+assert.deepEqual(getDailySummary(dailyDb), {
+  entries: 3,
+  udhaarPaise: 10500,
+  cashPaise: 6000,
+  paymentsPaise: 2000,
+});
+dailyDb.close();
+
+// cross-script customer resolution maps Devanagari and Latin names to the same key
+assert.equal(customerKey("रमेश"), "ramesh");
+assert.equal(customerKey("Ramesh"), "ramesh");
+assert.equal(customerKey("सुरेश"), customerKey("Suresh"));
+assert.equal(customerKey("राजेश"), customerKey("Rajesh"));
+assert.equal(customerKey("सुनीता"), customerKey("Sunita"));
+assert.equal(customerKey("ramesh"), "ramesh");
+const namesDb = openDb(":memory:");
+seedIfEmpty(namesDb);
+const hindiSale = addCreditEntry(namesDb, {
+  customer: "रमेश",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+assert.equal(hindiSale.customer, "रमेश");
+const hindiCustomer = findCustomerByName(namesDb, "रमेश");
+const englishCustomer = findCustomerByName(namesDb, "Ramesh");
+assert.ok(hindiCustomer);
+assert.ok(englishCustomer);
+assert.equal(englishCustomer.id, hindiCustomer.id);
+assert.equal(englishCustomer.name, "रमेश");
+assert.equal(findCustomerByName(namesDb, "ramesh")?.id, hindiCustomer.id);
+const englishPayment = recordPayment(namesDb, "Ramesh", 2000, "test");
+assert.equal(englishPayment.customer, "रमेश");
+assert.equal(englishPayment.balancePaise, 2200);
+const englishSale = addCreditEntry(namesDb, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 1, unit: "kg" }],
+  totalPaise: 5500,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+assert.equal(englishSale.customer, "रमेश");
+assert.equal(englishSale.balancePaise, 7700);
+const customerCount = namesDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+assert.equal(customerCount.n, 1);
+const correctedByEnglish = correctLastEntry(namesDb, {
+  customer: "Ramesh",
+  newTotalPaise: 5000,
+  rawUtterance: "test",
+});
+assert.equal(correctedByEnglish.originalEntryId, englishSale.entryId);
+assert.equal(correctedByEnglish.customer, "रमेश");
+assert.equal(correctedByEnglish.balancePaise, 7200);
+namesDb.close();
+
+// native-script item aliases resolve to catalog items
+const aliasDb = openDb(":memory:");
+seedIfEmpty(aliasDb);
+assert.equal(findItemStock(aliasDb, "சர்க்கரை")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "పిండి")?.name, "Flour");
+assert.equal(findItemStock(aliasDb, "চিনি")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "साखर")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "எண்ணெய்")?.name, "Oil");
+assert.equal(findItemStock(aliasDb, "చక్కెర")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "ખાંડ")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "ಸಕ್ಕರೆ")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "പഞ്ചസാര")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "ਖੰਡ")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "ଚିନି")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "floor")?.name, "Flour");
+assert.equal(findItemStock(aliasDb, "maida")?.name, "Flour");
+assert.equal(findItemStock(aliasDb, "suger")?.name, "Sugar");
+assert.equal(findItemStock(aliasDb, "rise")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "தேநீர்")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "టీ")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "চা")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "ચા")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "ಟೀ")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "ചായ")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "चहा")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "ਚਾਹ")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "ଚା")?.name, "Tea");
+assert.equal(findItemStock(aliasDb, "பருப்பு")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "పప్పు")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "ডাল")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "દાળ")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "ಬೇಳೆ")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "പരിപ്പ്")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "डाळ")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "ਦਾਲ")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "ଡାଲି")?.name, "Dal");
+assert.equal(findItemStock(aliasDb, "அரிசி")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "బియ్యం")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "চাল")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "ચોખા")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "ಅಕ್ಕಿ")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "അരി")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "तांदूळ")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "ਚੌਲ")?.name, "Rice");
+assert.equal(findItemStock(aliasDb, "ଚାଉଳ")?.name, "Rice");
+aliasDb.close();
+
+// phonetic fallback resolves Latin spelling variants when unique
+const phoneticDb = openDb(":memory:");
+seedIfEmpty(phoneticDb);
+addCreditEntry(phoneticDb, {
+  customer: "सुनीता",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+addCreditEntry(phoneticDb, {
+  customer: "रमेश",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+assert.equal(findCustomerByName(phoneticDb, "Sunitha")?.name, "सुनीता");
+assert.equal(findCustomerByName(phoneticDb, "Ramesh")?.name, "रमेश");
+addCreditEntry(phoneticDb, {
+  customer: "Rajesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const rajeshRow = findCustomerByName(phoneticDb, "Rajesh");
+const rameshRow = findCustomerByName(phoneticDb, "Ramesh");
+assert.ok(rajeshRow);
+assert.ok(rameshRow);
+assert.equal(rajeshRow.name, "Rajesh");
+assert.equal(rameshRow.name, "रमेश");
+assert.notEqual(rajeshRow.id, rameshRow.id);
+assert.equal(findCustomerByName(phoneticDb, "रमेश")?.name, "रमेश");
+phoneticDb.close();
+
+const phonetic2Db = openDb(":memory:");
+seedIfEmpty(phonetic2Db);
+addCreditEntry(phonetic2Db, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+addCreditEntry(phonetic2Db, {
+  customer: "Rameshwar",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+assert.equal(findCustomerByName(phonetic2Db, "Ramesh")?.name, "Ramesh");
+assert.equal(findCustomerByName(phonetic2Db, "Ramesha")?.name, "Ramesh");
+assert.equal(findCustomerByName(phonetic2Db, "Rameshwar")?.name, "Rameshwar");
+phonetic2Db
+  .prepare("INSERT INTO customers (name, name_norm) VALUES (?, ?)")
+  .run("Sunita", "sunita");
+phonetic2Db
+  .prepare("INSERT INTO customers (name, name_norm) VALUES (?, ?)")
+  .run("Sunitha", "sunitha");
+assert.equal(findCustomerByName(phonetic2Db, "Sunitha")?.name, "Sunitha");
+assert.equal(findCustomerByName(phonetic2Db, "Suneeta"), null);
+phonetic2Db.close();
 
 console.log("ledger check ok");
 db.close();

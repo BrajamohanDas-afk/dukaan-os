@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS entries (
   note TEXT NOT NULL DEFAULT '',
   raw_utterance TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'corrected')),
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reverses_entry_id INTEGER REFERENCES entries(id)
 );
 
 CREATE TABLE IF NOT EXISTS entry_items (
@@ -38,6 +39,14 @@ CREATE TABLE IF NOT EXISTS entry_items (
   qty REAL NOT NULL,
   unit TEXT NOT NULL,
   unit_price_paise INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id INTEGER NOT NULL REFERENCES items(id),
+  delta_qty REAL NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 `;
 
@@ -79,6 +88,10 @@ export function openDb(path: string): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  const entryColumns = db.prepare("PRAGMA table_info(entries)").all() as unknown as { name: string }[];
+  if (!entryColumns.some((column) => column.name === "reverses_entry_id")) {
+    db.exec("ALTER TABLE entries ADD COLUMN reverses_entry_id INTEGER REFERENCES entries(id)");
+  }
   return db;
 }
 
@@ -128,24 +141,89 @@ const ITEM_ALIASES: Record<string, string> = {
   aata: "Flour",
   atta: "Flour",
   "gehun ka atta": "Flour",
+  "गेहूं का आटा": "Flour",
+  "गेहूँ का आटा": "Flour",
+  floor: "Flour",
+  maida: "Flour",
+  "கோதுமை மாவு": "Flour",
+  "மாவு": "Flour",
+  "పిండి": "Flour",
+  "గోధుమ పిండి": "Flour",
+  "আটা": "Flour",
+  "ময়দা": "Flour",
+  "લોટ": "Flour",
+  "ಹಿಟ್ಟು": "Flour",
+  "മാവ്": "Flour",
+  "पीठ": "Flour",
+  "ਆਟਾ": "Flour",
+  "ଅଟା": "Flour",
   "तेल": "Oil",
   tel: "Oil",
   oil: "Oil",
+  "எண்ணெய்": "Oil",
+  "నూనె": "Oil",
+  "তেল": "Oil",
+  "તેલ": "Oil",
+  "ಎಣ್ಣೆ": "Oil",
+  "എണ്ണ": "Oil",
+  "ਤੇਲ": "Oil",
+  "ତେଲ": "Oil",
   "चीनी": "Sugar",
   cheeni: "Sugar",
   chini: "Sugar",
   sugar: "Sugar",
+  suger: "Sugar",
+  "சர்க்கரை": "Sugar",
+  "చక్కెర": "Sugar",
+  "పంచదార": "Sugar",
+  "চিনি": "Sugar",
+  "ખાંડ": "Sugar",
+  "ಸಕ್ಕರೆ": "Sugar",
+  "പഞ്ചസാര": "Sugar",
+  "साखर": "Sugar",
+  "ਖੰਡ": "Sugar",
+  "ਸ਼ੱਕਰ": "Sugar",
+  "ଚିନି": "Sugar",
   "चाय पत्ती": "Tea",
   chai: "Tea",
   "chai patti": "Tea",
   tea: "Tea",
   "चाय": "Tea",
+  "தேநீர்": "Tea",
+  "டீ": "Tea",
+  "టీ": "Tea",
+  "চা": "Tea",
+  "ચા": "Tea",
+  "ಟೀ": "Tea",
+  "ചായ": "Tea",
+  "चहा": "Tea",
+  "ਚਾਹ": "Tea",
+  "ଚା": "Tea",
   "दाल": "Dal",
   dal: "Dal",
   daal: "Dal",
+  "பருப்பு": "Dal",
+  "పప్పు": "Dal",
+  "ডাল": "Dal",
+  "દાળ": "Dal",
+  "ಬೇಳೆ": "Dal",
+  "പരിപ്പ്": "Dal",
+  "डाळ": "Dal",
+  "ਦਾਲ": "Dal",
+  "ଡାଲି": "Dal",
   "चावल": "Rice",
   chawal: "Rice",
   rice: "Rice",
+  rise: "Rice",
+  "அரிசி": "Rice",
+  "బియ్యం": "Rice",
+  "চাল": "Rice",
+  "ચોખા": "Rice",
+  "ಅಕ್ಕಿ": "Rice",
+  "അരി": "Rice",
+  "तांदूळ": "Rice",
+  "ਚੌਲ": "Rice",
+  "ଚାଉଳ": "Rice",
 };
 
 const SEED_ITEMS: { name: string; unit: string; pricePaise: number; qty: number }[] = [
@@ -191,9 +269,63 @@ export interface UdhaarResult {
   rows: LedgerCustomer[];
 }
 
-interface CustomerRow {
+export interface CustomerRow {
   id: number;
   name: string;
+}
+
+export interface StockResult {
+  name: string;
+  unit: string;
+  qty: number;
+  pricePaise: number;
+}
+
+export interface StockInInput {
+  item: string;
+  qty: number;
+  unit: string;
+  unitPricePaise: number | null;
+  rawUtterance: string;
+}
+
+export interface CorrectEntryInput {
+  customer?: string;
+  newTotalPaise?: number;
+  newPaidPaise?: number;
+  newItems?: ItemInput[];
+  newAmountPaise?: number;
+  rawUtterance: string;
+}
+
+export interface CorrectEntryResult {
+  originalEntryId: number;
+  newEntryId: number;
+  customer: string;
+  kind: "credit" | "cash_sale" | "payment";
+  totalPaise: number;
+  paidPaise: number;
+  balancePaise: number;
+}
+
+export interface CustomerLedgerResult {
+  name: string;
+  balancePaise: number;
+  entries: {
+    id: number;
+    kind: string;
+    amountPaise: number;
+    paidPaise: number;
+    status: string;
+    date: string;
+  }[];
+}
+
+export interface DailySummary {
+  entries: number;
+  udhaarPaise: number;
+  cashPaise: number;
+  paymentsPaise: number;
 }
 
 interface ItemRow {
@@ -209,6 +341,163 @@ function normName(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+const DEVANAGARI_CONSONANTS: Record<string, string> = {
+  "क": "k",
+  "ख": "kh",
+  "ग": "g",
+  "घ": "gh",
+  "ङ": "ng",
+  "च": "ch",
+  "छ": "chh",
+  "ज": "j",
+  "झ": "jh",
+  "ञ": "ny",
+  "ट": "t",
+  "ठ": "th",
+  "ड": "d",
+  "ढ": "dh",
+  "ण": "n",
+  "त": "t",
+  "थ": "th",
+  "द": "d",
+  "ध": "dh",
+  "न": "n",
+  "प": "p",
+  "फ": "ph",
+  "ब": "b",
+  "भ": "bh",
+  "म": "m",
+  "य": "y",
+  "र": "r",
+  "ल": "l",
+  "व": "v",
+  "श": "sh",
+  "ष": "sh",
+  "स": "s",
+  "ह": "h",
+  "\u0958": "q",
+  "\u0959": "kh",
+  "\u095A": "gh",
+  "\u095B": "z",
+  "\u095C": "r",
+  "\u095D": "rh",
+  "\u095E": "f",
+  "\u095F": "y",
+  "क\u093C": "q",
+  "ख\u093C": "kh",
+  "ग\u093C": "gh",
+  "ज\u093C": "z",
+  "ड\u093C": "r",
+  "ढ\u093C": "rh",
+  "फ\u093C": "f",
+  "य\u093C": "y",
+};
+
+const DEVANAGARI_VOWEL_SIGNS: Record<string, string> = {
+  "ा": "a",
+  "ि": "i",
+  "ी": "i",
+  "ु": "u",
+  "ू": "u",
+  "ृ": "ri",
+  "े": "e",
+  "ै": "ai",
+  "ो": "o",
+  "ौ": "au",
+};
+
+const DEVANAGARI_INDEPENDENT_VOWELS: Record<string, string> = {
+  "अ": "a",
+  "आ": "a",
+  "इ": "i",
+  "ई": "i",
+  "उ": "u",
+  "ऊ": "u",
+  "ऋ": "ri",
+  "ए": "e",
+  "ऐ": "ai",
+  "ओ": "o",
+  "औ": "au",
+};
+
+function transliterateDevanagari(value: string): string {
+  const chars = Array.from(value);
+  let out = "";
+  let lastInherentA = false;
+  const finalizeWord = (): void => {
+    if (lastInherentA) {
+      out = out.slice(0, -1);
+      lastInherentA = false;
+    }
+  };
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i] ?? "";
+    const nextChar = chars[i + 1];
+    const nuktaKey = nextChar === "\u093C" ? ch + "\u093C" : undefined;
+    const consonant = nuktaKey !== undefined ? DEVANAGARI_CONSONANTS[nuktaKey] : DEVANAGARI_CONSONANTS[ch];
+    if (consonant !== undefined) {
+      if (nuktaKey !== undefined) i += 1;
+      out += consonant;
+      lastInherentA = false;
+      const next = chars[i + 1];
+      const followedByVowelSign = next !== undefined && DEVANAGARI_VOWEL_SIGNS[next] !== undefined;
+      if (next === "\u094D" || followedByVowelSign) {
+        // Virama or vowel sign supplies or replaces the inherent vowel.
+      } else {
+        out += "a";
+        lastInherentA = true;
+      }
+      continue;
+    }
+    if (ch === "\u094D" || ch === "\u093C") {
+      lastInherentA = false;
+      continue;
+    }
+    const vowelSign = DEVANAGARI_VOWEL_SIGNS[ch];
+    if (vowelSign !== undefined) {
+      out += vowelSign;
+      lastInherentA = false;
+      continue;
+    }
+    const independentVowel = DEVANAGARI_INDEPENDENT_VOWELS[ch];
+    if (independentVowel !== undefined) {
+      out += independentVowel;
+      lastInherentA = false;
+      continue;
+    }
+    if (ch === "\u0902" || ch === "\u0901") {
+      out += "n";
+      lastInherentA = false;
+      continue;
+    }
+    finalizeWord();
+    if (/[A-Za-z0-9]/.test(ch)) out += ch;
+  }
+  finalizeWord();
+  return out;
+}
+
+export function customerKey(name: string): string {
+  return transliterateDevanagari(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function phoneticKey(key: string): string {
+  return key
+    .replace(/ph/g, "f")
+    .replace(/th/g, "t")
+    .replace(/dh/g, "d")
+    .replace(/sh/g, "s")
+    .replace(/ch/g, "c")
+    .replace(/ee/g, "i")
+    .replace(/oo/g, "u")
+    .replace(/aa/g, "a")
+    .replace(/w/g, "v")
+    .replace(/(.)\1+/g, "$1")
+    .replace(/a$/, "");
+}
+
 export function seedIfEmpty(db: DatabaseSync): void {
   const count = db.prepare("SELECT COUNT(*) AS n FROM items").get() as { n: number };
   if (count.n > 0) return;
@@ -219,7 +508,19 @@ export function seedIfEmpty(db: DatabaseSync): void {
 }
 
 function findCustomer(db: DatabaseSync, name: string): CustomerRow | undefined {
-  return db.prepare("SELECT id, name FROM customers WHERE name_norm = ?").get(normName(name)) as CustomerRow | undefined;
+  const key = customerKey(name);
+  if (key === "") return undefined;
+  const rows = db.prepare("SELECT id, name FROM customers ORDER BY id ASC").all() as unknown as CustomerRow[];
+  const exact = rows.find((row) => customerKey(row.name) === key);
+  if (exact) return exact;
+  const phonetic = phoneticKey(key);
+  if (phonetic === "") return undefined;
+  const matches = rows.filter((row) => phoneticKey(customerKey(row.name)) === phonetic);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function findCustomerByName(db: DatabaseSync, name: string): CustomerRow | null {
+  return findCustomer(db, name) ?? null;
 }
 
 function findOrCreateCustomer(db: DatabaseSync, name: string): CustomerRow {
@@ -252,15 +553,6 @@ function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
   return undefined;
 }
 
-function resolveItem(db: DatabaseSync, name: string, unit: string): ItemRow {
-  const found = findItem(db, name);
-  if (found) return found;
-  const clean = name.trim();
-  const info = db
-    .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, 0, 0)")
-    .run(clean, normName(clean), unit);
-  return { id: Number(info.lastInsertRowid), name: clean, name_norm: normName(clean), unit, price_paise: 0, stock_qty: 0 };
-}
 
 function customerBalance(db: DatabaseSync, customerId: number): number {
   const row = db
@@ -275,6 +567,10 @@ function customerBalance(db: DatabaseSync, customerId: number): number {
 }
 
 export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): CreditEntryResult {
+  if (!Number.isInteger(input.totalPaise) || input.totalPaise <= 0) throw new Error("bad_args");
+  if (!Number.isInteger(input.paidPaise) || input.paidPaise < 0 || input.paidPaise > input.totalPaise) {
+    throw new Error("bad_args");
+  }
   db.exec("BEGIN");
   try {
     const customer = findOrCreateCustomer(db, input.customer);
@@ -284,7 +580,11 @@ export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): Credi
       .run(customer.id, kind, input.totalPaise, input.paidPaise, input.rawUtterance);
     const entryId = Number(info.lastInsertRowid);
     for (const item of input.items) {
-      const row = resolveItem(db, item.name, item.unit);
+      const row = findItem(db, item.name);
+      if (!row) throw new Error("unknown_product:" + item.name);
+      if (row.stock_qty < item.qty) {
+        throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
+      }
       db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(entryId, row.id, item.qty, item.unit);
       db.prepare("UPDATE items SET stock_qty = stock_qty - ? WHERE id = ?").run(item.qty, row.id);
     }
@@ -345,4 +645,229 @@ export function getStock(db: DatabaseSync, item?: string): StockRow[] {
   const row = findItem(db, item);
   if (!row) return [];
   return [{ name: row.name, unit: row.unit, qty: row.stock_qty, price_paise: row.price_paise }];
+}
+
+export function findItemStock(db: DatabaseSync, name: string): StockRow | null {
+  const row = findItem(db, name);
+  if (!row) return null;
+  return { name: row.name, unit: row.unit, qty: row.stock_qty, price_paise: row.price_paise };
+}
+
+export function recordStockIn(db: DatabaseSync, input: StockInInput): StockResult {
+  db.exec("BEGIN");
+  try {
+    const reason = "stock_in: " + input.rawUtterance;
+    const existing = findItem(db, input.item);
+    if (existing) {
+      const newQty = existing.stock_qty + input.qty;
+      const newPrice = input.unitPricePaise !== null ? input.unitPricePaise : existing.price_paise;
+      db.prepare("UPDATE items SET stock_qty = ?, price_paise = ? WHERE id = ?").run(newQty, newPrice, existing.id);
+      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(existing.id, input.qty, reason);
+      db.exec("COMMIT");
+      return { name: existing.name, unit: existing.unit, qty: newQty, pricePaise: newPrice };
+    }
+    const clean = input.item.trim();
+    const price = input.unitPricePaise ?? 0;
+    const info = db
+      .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, ?, ?)")
+      .run(clean, normName(clean), input.unit, price, input.qty);
+    const itemId = Number(info.lastInsertRowid);
+    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(itemId, input.qty, reason);
+    db.exec("COMMIT");
+    return { name: clean, unit: input.unit, qty: input.qty, pricePaise: price };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function adjustStock(db: DatabaseSync, item: string, deltaQty: number, reason: string): StockResult {
+  db.exec("BEGIN");
+  try {
+    const row = findItem(db, item);
+    if (!row) throw new Error("unknown_product:" + item);
+    const newQty = row.stock_qty + deltaQty;
+    if (newQty < 0) {
+      throw new Error("negative_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
+    }
+    db.prepare("UPDATE items SET stock_qty = ? WHERE id = ?").run(newQty, row.id);
+    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(row.id, deltaQty, reason);
+    db.exec("COMMIT");
+    return { name: row.name, unit: row.unit, qty: newQty, pricePaise: row.price_paise };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+interface EntryRow {
+  id: number;
+  customer_id: number | null;
+  kind: "credit" | "payment" | "cash_sale";
+  amount_paise: number;
+  paid_paise: number;
+  note: string;
+  raw_utterance: string;
+  status: "active" | "corrected";
+  created_at: string;
+  reverses_entry_id: number | null;
+}
+
+export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): CorrectEntryResult {
+  let original: EntryRow | undefined;
+  if (input.customer !== undefined) {
+    const matched = findCustomer(db, input.customer);
+    if (!matched) throw new Error("no_entry");
+    original = db
+      .prepare("SELECT * FROM entries WHERE status = 'active' AND customer_id = ? ORDER BY id DESC LIMIT 1")
+      .get(matched.id) as EntryRow | undefined;
+  } else {
+    original = db
+      .prepare("SELECT * FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1")
+      .get() as EntryRow | undefined;
+  }
+  if (!original) throw new Error("no_entry");
+
+  db.exec("BEGIN");
+  try {
+    const customerRow =
+      original.customer_id === null
+        ? undefined
+        : (db.prepare("SELECT id, name FROM customers WHERE id = ?").get(original.customer_id) as CustomerRow | undefined);
+    const customerName = customerRow?.name ?? "";
+
+    db.prepare("UPDATE entries SET status = 'corrected' WHERE id = ?").run(original.id);
+
+    let newEntryId: number;
+    let resultKind: "credit" | "cash_sale" | "payment";
+    let resultTotal: number;
+    let resultPaid: number;
+
+    if (original.kind === "payment") {
+      const amount = input.newAmountPaise ?? input.newTotalPaise ?? original.amount_paise;
+      if (!Number.isInteger(amount) || amount <= 0) throw new Error("bad_args");
+      const info = db
+        .prepare(
+          "INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance, reverses_entry_id) VALUES (?, 'payment', ?, 0, ?, ?)",
+        )
+        .run(original.customer_id, amount, input.rawUtterance, original.id);
+      newEntryId = Number(info.lastInsertRowid);
+      resultKind = "payment";
+      resultTotal = amount;
+      resultPaid = 0;
+    } else {
+      const oldItems = db
+        .prepare(
+          `SELECT ei.item_id AS item_id, ei.qty AS qty, ei.unit AS unit, i.name AS name
+             FROM entry_items ei
+             JOIN items i ON i.id = ei.item_id
+            WHERE ei.entry_id = ?
+            ORDER BY ei.id ASC`,
+        )
+        .all(original.id) as unknown as { item_id: number; qty: number; unit: string; name: string }[];
+      for (const oldItem of oldItems) {
+        db.prepare("UPDATE items SET stock_qty = stock_qty + ? WHERE id = ?").run(oldItem.qty, oldItem.item_id);
+      }
+      const itemsToUse: ItemInput[] =
+        input.newItems ?? oldItems.map((oldItem) => ({ name: oldItem.name, qty: oldItem.qty, unit: oldItem.unit }));
+      const total = input.newTotalPaise ?? original.amount_paise;
+      const paid = input.newPaidPaise ?? original.paid_paise;
+      if (!Number.isInteger(total) || total <= 0 || !Number.isInteger(paid) || paid < 0 || paid > total) {
+        throw new Error("bad_args");
+      }
+      const kind = total - paid > 0 ? "credit" : "cash_sale";
+      const info = db
+        .prepare(
+          "INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance, reverses_entry_id) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(original.customer_id, kind, total, paid, input.rawUtterance, original.id);
+      newEntryId = Number(info.lastInsertRowid);
+      for (const item of itemsToUse) {
+        const row = findItem(db, item.name);
+        if (!row) throw new Error("unknown_product:" + item.name);
+        if (row.stock_qty < item.qty) {
+          throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
+        }
+        db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(
+          newEntryId,
+          row.id,
+          item.qty,
+          item.unit,
+        );
+        db.prepare("UPDATE items SET stock_qty = stock_qty - ? WHERE id = ?").run(item.qty, row.id);
+      }
+      resultKind = kind;
+      resultTotal = total;
+      resultPaid = paid;
+    }
+
+    const balancePaise = original.customer_id === null ? 0 : customerBalance(db, original.customer_id);
+    db.exec("COMMIT");
+    return {
+      originalEntryId: original.id,
+      newEntryId,
+      customer: customerName,
+      kind: resultKind,
+      totalPaise: resultTotal,
+      paidPaise: resultPaid,
+      balancePaise,
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function getCustomerLedger(db: DatabaseSync, customer: string): CustomerLedgerResult {
+  const found = findCustomerByName(db, customer);
+  if (!found) return { name: customer, balancePaise: 0, entries: [] };
+  const rows = db
+    .prepare(
+      `SELECT id, kind, amount_paise, paid_paise, status, created_at
+         FROM entries
+        WHERE customer_id = ?
+        ORDER BY id DESC
+        LIMIT 5`,
+    )
+    .all(found.id) as unknown as {
+    id: number;
+    kind: string;
+    amount_paise: number;
+    paid_paise: number;
+    status: string;
+    created_at: string;
+  }[];
+  return {
+    name: found.name,
+    balancePaise: customerBalance(db, found.id),
+    entries: rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      amountPaise: row.amount_paise,
+      paidPaise: row.paid_paise,
+      status: row.status,
+      date: row.created_at,
+    })),
+  };
+}
+
+export function getDailySummary(db: DatabaseSync): DailySummary {
+  const row = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS entries,
+         COALESCE(SUM(CASE WHEN kind = 'credit' THEN amount_paise - paid_paise ELSE 0 END), 0) AS udhaar_paise,
+         COALESCE(SUM(CASE WHEN kind = 'payment' THEN amount_paise ELSE 0 END), 0) AS payments_paise,
+         COALESCE(SUM(CASE WHEN kind IN ('credit', 'cash_sale') THEN paid_paise ELSE 0 END), 0) AS cash_paid_paise
+       FROM entries
+       WHERE status = 'active'
+         AND date(created_at, 'localtime') = date('now', 'localtime')`,
+    )
+    .get() as unknown as { entries: number; udhaar_paise: number; payments_paise: number; cash_paid_paise: number };
+  return {
+    entries: row.entries,
+    udhaarPaise: row.udhaar_paise,
+    cashPaise: row.cash_paid_paise + row.payments_paise,
+    paymentsPaise: row.payments_paise,
+  };
 }
