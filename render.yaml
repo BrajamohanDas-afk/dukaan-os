@@ -1,0 +1,12 @@
+services:
+  - type: web
+    runtime: node
+    name: dukaan-os
+    region: singapore
+    plan: free
+    buildCommand: npm install
+    startCommand: npm run seed:demo -- --if-empty && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: SARVAM_API_KEY
+        sync: false

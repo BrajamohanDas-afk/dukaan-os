@@ -48,6 +48,15 @@ const DEMO_ITEMS: DemoItem[] = [
 console.log(`seed:demo target: ${DB_PATH}`);
 const db = openDb(DB_PATH);
 
+if (process.argv.includes("--if-empty")) {
+  const existing = db.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+  if (existing.n > 0) {
+    console.log(`seed:demo skipped: ${existing.n} customers already present`);
+    db.close();
+    process.exit(0);
+  }
+}
+
 try {
   db.exec("BEGIN");
 
