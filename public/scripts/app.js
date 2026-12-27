@@ -226,6 +226,13 @@ function setBodyMessage(tbody, colSpan, message) {
   tbody.replaceChildren(emptyRow(colSpan, message));
 }
 
+function emptyListItem(message) {
+  const item = document.createElement("li");
+  item.className = "empty-row";
+  item.textContent = message;
+  return item;
+}
+
 function createAlertIcon(size = 13) {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -259,42 +266,61 @@ function createVoiceMark(isLatest) {
 }
 
 function buildEntryRow(entry, isLatest) {
-  const tr = document.createElement("tr");
-  tr.className = "entry-row";
-
-  const voiceTd = document.createElement("td");
-  voiceTd.className = "voice-cell";
-  voiceTd.append(createVoiceMark(isLatest));
+  const item = document.createElement("li");
+  item.className = "entry-row";
+  item.append(createVoiceMark(isLatest));
 
   const customer = toText(entry && entry.customer).trim() || "—";
+  const body = document.createElement("div");
+  body.className = "entry-body";
 
-  const typeTd = document.createElement("td");
-  typeTd.className = "type-cell";
-  const typeLabel = document.createElement("span");
-  typeLabel.className = "type-label";
-  typeLabel.textContent = entryTypeLabel(entry);
-  typeTd.append(typeLabel);
+  const title = document.createElement("p");
+  title.className = "entry-title";
+  const nameEl = document.createElement("span");
+  nameEl.className = "entry-customer";
+  nameEl.textContent = customer;
+  const typeEl = document.createElement("span");
+  typeEl.className = "entry-type";
+  typeEl.textContent = entryTypeLabel(entry);
+  title.append(nameEl, typeEl);
   if (entry && entry.status === "corrected") {
     const tag = document.createElement("span");
     tag.className = "tag-corrected";
     tag.textContent = "Corrected";
-    typeTd.append(" ", tag);
+    title.append(tag);
   }
-
-  const amountText = entryAmountText(entry);
-  const amountTd = cell(amountText, "num cell-amount");
-  if (amountText === "—") amountTd.classList.add("is-empty");
-
-  const paidText = entryPaidText(entry);
-  const paidTd = cell(paidText, "num cell-paid");
-  if (paidText === "—") paidTd.classList.add("is-empty");
+  body.append(title);
 
   const time = relativeTime(entry && entry.created_at);
   const note = entryNote(entry);
-  const timeNote = [time, note].filter(Boolean).join(" · ") || "—";
+  const detail = [note, time].filter(Boolean).join(" · ") || "—";
+  const noteEl = document.createElement("p");
+  noteEl.className = "entry-note";
+  noteEl.textContent = detail;
+  body.append(noteEl);
 
-  tr.append(voiceTd, cell(customer, "cell-customer"), typeTd, amountTd, paidTd, cell(timeNote, "cell-time"));
-  return tr;
+  const money = document.createElement("div");
+  money.className = "entry-money";
+  const isPayment = Boolean(entry) && entry.kind === "payment" && !isCorrectionEntry(entry);
+  const amountText = entryAmountText(entry);
+  const paidText = entryPaidText(entry);
+  const primary = isPayment ? paidText : amountText;
+  const secondary = !isPayment && paidText !== "—" ? `Paid ${paidText}` : "";
+
+  const amountEl = document.createElement("p");
+  amountEl.className = "entry-amount";
+  amountEl.textContent = primary;
+  if (primary === "—") amountEl.classList.add("is-empty");
+  money.append(amountEl);
+  if (secondary !== "") {
+    const paidEl = document.createElement("p");
+    paidEl.className = "entry-paid";
+    paidEl.textContent = secondary;
+    money.append(paidEl);
+  }
+
+  item.append(body, money);
+  return item;
 }
 
 /* --------------------------------------------------------------------------
@@ -312,24 +338,15 @@ function renderStats(summary) {
   els.statPending.textContent = formatINR(summary.pending_paise);
 
   const change = summary.pending_change_today_paise;
-  els.statPendingChange.classList.remove("is-positive", "is-negative");
-  if (change > 0) {
-    els.statPendingChange.textContent = `${formatSignedINR(change)} today`;
-    els.statPendingChange.classList.add("is-positive");
-  } else if (change < 0) {
-    els.statPendingChange.textContent = `${formatSignedINR(change)} today`;
-    els.statPendingChange.classList.add("is-negative");
-  } else {
-    els.statPendingChange.textContent = "No change today";
-  }
+  els.statPendingChange.textContent = change === 0 ? "No change today" : `${formatSignedINR(change)} today`;
 
   els.statCustomers.textContent = formatInteger(summary.customers_count);
-  els.statCustomersSub.textContent = `${formatInteger(summary.pending_customers_count)} pending balance`;
+  els.statCustomersSub.textContent = `${formatInteger(summary.pending_customers_count)} with pending`;
 
   els.statEntries.textContent = formatInteger(summary.entries_today);
   if (summary.last_entry_at) {
     const last = relativeTime(summary.last_entry_at);
-    els.statEntriesSub.textContent = last ? `Last ${last}` : "No entries yet";
+    els.statEntriesSub.textContent = !last ? "No entries yet" : last === "just now" ? "Just now" : `Last ${last}`;
   } else {
     els.statEntriesSub.textContent = "No entries yet";
   }
@@ -344,8 +361,14 @@ function renderKhata(customers, summary) {
   els.khataBody.replaceChildren();
 
   if (customers.length === 0) {
-    els.khataBody.append(emptyRow(2, "No khata yet. Speak a sale to add the first customer."));
+    els.khataBody.append(emptyRow(3, "No khata yet. Speak a sale to add the first customer."));
     return;
+  }
+
+  let maxBalance = 0;
+  for (const customer of customers) {
+    const balance = toNumber(customer && customer.balance_paise, 0);
+    if (balance > maxBalance) maxBalance = balance;
   }
 
   const fragment = document.createDocumentFragment();
@@ -353,10 +376,24 @@ function renderKhata(customers, summary) {
     const name = toText(customer && customer.name).trim() || "—";
     const balance = toNumber(customer && customer.balance_paise, 0);
     const balanceText = balance === 0 ? "₹0" : formatINR(balance);
+
     const tr = document.createElement("tr");
+    const barTd = document.createElement("td");
+    barTd.className = "col-bar";
+    const bar = document.createElement("span");
+    bar.className = "bal-bar";
+    bar.setAttribute("aria-hidden", "true");
+    if (balance > 0 && maxBalance > 0) {
+      const fill = document.createElement("i");
+      fill.style.width = `${Math.max(2, Math.round((balance / maxBalance) * 100))}%`;
+      bar.append(fill);
+      if (balance === maxBalance) bar.classList.add("is-top");
+    }
+    barTd.append(bar);
+
     const balanceTd = cell(balanceText, "num cell-balance");
     if (balance === 0) balanceTd.classList.add("is-zero");
-    tr.append(cell(name, "cell-customer"), balanceTd);
+    tr.append(cell(name, "cell-customer"), barTd, balanceTd);
     fragment.append(tr);
   }
   els.khataBody.append(fragment);
@@ -371,7 +408,7 @@ function renderStock(stock) {
   els.stockBody.replaceChildren();
 
   if (stock.length === 0) {
-    els.stockBody.append(emptyRow(4, "No stock items."));
+    els.stockBody.append(emptyRow(4, "No stock items. Add stock by voice."));
     return;
   }
 
@@ -409,7 +446,7 @@ function renderEntries(entries, highlight) {
 
   els.entriesBody.replaceChildren();
   if (entries.length === 0) {
-    els.entriesBody.append(emptyRow(6, "No entries yet."));
+    els.entriesBody.append(emptyListItem("No entries yet. Hold to speak a sale."));
     return;
   }
 
@@ -421,7 +458,7 @@ function renderEntries(entries, highlight) {
 
   const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (highlight && !reduceMotion) {
-    const firstRow = els.entriesBody.querySelector("tr.entry-row");
+    const firstRow = els.entriesBody.querySelector("li.entry-row");
     if (firstRow) {
       firstRow.classList.add("is-new");
       window.clearTimeout(highlightTimer);
@@ -458,9 +495,9 @@ function showInitialLoadFailure() {
   els.statEntriesSub.textContent = "Unavailable";
   els.khataSub.textContent = "Unavailable";
   els.stockSub.textContent = "Unavailable";
-  setBodyMessage(els.khataBody, 2, "Could not load the khata. Retrying…");
+  setBodyMessage(els.khataBody, 3, "Could not load the khata. Retrying…");
   setBodyMessage(els.stockBody, 4, "Could not load stock. Retrying…");
-  setBodyMessage(els.entriesBody, 6, "Could not load entries. Retrying…");
+  els.entriesBody.replaceChildren(emptyListItem("Could not load entries. Retrying…"));
 }
 
 /* --------------------------------------------------------------------------

@@ -104,7 +104,7 @@ npm run seed:demo        # load demo khata data; clears existing rows in the tar
 Two static pages served by `src/server.ts`, with no build step and an unchanged API (`GET /api/health`, `GET /api/ledger`, `POST /api/voice?language=...`):
 
 - `/` (`public/index.html`) — the landing page: hero with a labelled `Demo ledger` preview, measured proof strip, problem, how it works, feature blocks for corrections, the stock guard and multi-name questions, languages, evidence, trust, roadmap and FAQ. The page is static and makes no live API calls.
-- `/app` (`public/app.html`) — the voice khata workspace: the hold-to-talk console (waveform, transcript, confirmation, timings and audio playback), three summary stats from `/api/ledger`, and the `Udhaar khata`, `Stock` and `Recent entries` tables. It refreshes from `/api/ledger` and writes through `POST /api/voice`.
+- `/app` (`public/app.html`) — the voice khata workspace: a sticky hold-to-talk console (waveform, transcript, confirmation, timings, `Play audio` and three sample lines), a pending-udhaar summary band, `Udhaar khata` with a relative balance bar per customer, `Stock`, and `Recent entries` as a voice-marked list. Every figure comes from `/api/ledger`; the page refreshes from it and writes through `POST /api/voice`. Layout: one column below 1024px, console left from 1024px, two panes inside the board from 1280px.
 
 A fresh database file is seeded only with the six catalog items. `npm run seed:demo` loads 14 customers, 6 stock items and 8 entries today into the configured database (`data/dukaan.db`, or `DUKAAN_DB_PATH` if set). **It clears every table first**, so do not run it against data you want to keep.
 
@@ -217,7 +217,7 @@ src/voice.ts         intent classification, translation and multilingual voice-o
 src/agent.ts         voice loop: speech-to-text -> intent gate -> chat tool calling -> confirmation -> speech
 src/server.ts        node:http server: static pages + /api/health, /api/ledger, /api/voice
 public/index.html    / landing page: product story, static demo ledger, evidence, FAQ
-public/app.html      /app workspace: voice console, summary stats, khata, stock, recent entries
+public/app.html      /app workspace: voice console, summary band, khata bars, stock, entries list
 public/styles/       tokens.css, site.css, app.css; public/scripts/ workspace and console JS
 public/fonts/        self-hosted woff2 files and OFL license texts
 scripts/check.ts     database + ledger self-check

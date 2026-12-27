@@ -19,17 +19,16 @@
     <div class="topbar-inner">
       <div class="brand-group">
         <a class="brand" href="/" aria-label="Dukaan-OS home">
-          <svg class="brand-mark" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3" /><path d="M8 8v8M11 6v12M14 9v6M17 10v4" /></svg>
+          <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3" /><path d="M8 8v8M11 6v12M14 9v6M17 10v4" /></svg>
           <span class="brand-name">Dukaan-OS</span>
         </a>
         <span class="header-chip">Voice khata</span>
       </div>
 
-      <nav class="topnav" aria-label="Workspace">
-        <a href="/">Home</a>
-        <a href="#khata">Ledger</a>
+      <nav class="topnav" aria-label="Workspace sections">
+        <a href="#khata">Khata</a>
         <a href="#stock">Stock</a>
-        <a href="#entries">History</a>
+        <a href="#entries">Entries</a>
       </nav>
 
       <div class="topbar-actions">
@@ -50,8 +49,6 @@
           </select>
           <svg class="select-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
         </div>
-
-        <span class="live-state"><span class="dot" aria-hidden="true"></span>Live</span>
 
         <a class="icon-link" href="https://github.com/BrajamohanDas-afk/dukaan-os" target="_blank" rel="noopener noreferrer" aria-label="Dukaan-OS on GitHub">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" /><path d="M9 18c-4.51 2-5-2-7-2" /></svg>
@@ -75,6 +72,7 @@
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><path d="M12 19v3" /></svg>
         <span id="talk-label">Hold to speak</span>
       </button>
+      <p class="talk-hint">Sale, payment, correction, stock or a question</p>
 
       <div class="wave-wrap">
         <div class="waveform" id="waveform" aria-hidden="true"></div>
@@ -84,19 +82,23 @@
         </div>
       </div>
 
-      <div class="voice-card">
-        <p class="voice-label">You said</p>
-        <p class="voice-text is-placeholder" id="transcript" aria-live="polite" aria-atomic="true">Hold the button and speak.</p>
-      </div>
+      <div class="exchange">
+        <div class="exchange-block">
+          <p class="voice-label">You said</p>
+          <p class="voice-text is-placeholder" id="transcript" aria-live="polite" aria-atomic="true">Hold the button and speak</p>
+        </div>
 
-      <div class="voice-card">
-        <p class="voice-label">Khata says</p>
-        <p class="voice-text is-placeholder" id="confirm" aria-live="polite" aria-atomic="true">Your reply will appear here.</p>
-        <p class="voice-note" id="duplicate-note" role="status" hidden>Already recorded.</p>
-        <button class="replay-btn" id="play-confirm" type="button" hidden>
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3" /></svg>
-          <span>Play audio confirmation</span>
-        </button>
+        <div class="exchange-block">
+          <div class="exchange-line">
+            <p class="voice-label">Khata says</p>
+            <button class="replay-btn" id="play-confirm" type="button" hidden>
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3" /></svg>
+              <span>Play audio</span>
+            </button>
+          </div>
+          <p class="voice-text is-placeholder" id="confirm" aria-live="polite" aria-atomic="true">Your reply will appear here</p>
+          <p class="voice-note" id="duplicate-note" role="status" hidden>Already recorded</p>
+        </div>
       </div>
 
       <p class="voice-error" id="voice-error" role="alert" hidden>
@@ -105,71 +107,71 @@
       </p>
 
       <p class="voice-meta" id="voice-meta">STT — · chat — · DB — · TTS —</p>
+
+      <div class="console-tips">
+        <p class="tips-label">Try saying</p>
+        <ul class="tips-list">
+          <li lang="hi-Latn">“Ramesh ke khate mein 2 kilo aata aur 1 litre tel likh do, 180 rupaye”</li>
+          <li lang="hi">“रमेश और सुनीता का कितना उधार बाकी है?”</li>
+          <li lang="hi">“आज का हिसाब बताओ”</li>
+        </ul>
+      </div>
     </section>
 
-    <!-- Khata, stock and history -->
+    <!-- Ledger summary, khata, stock and recent entries -->
     <div class="board">
       <p class="ledger-error" id="ledger-error" role="alert" hidden>
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>
         <span id="ledger-error-text">Ledger could not refresh. Retrying every few seconds.</span>
       </p>
 
-      <section class="stats" aria-label="Ledger summary">
-        <article class="stat-card">
-          <p class="stat-label">Pending udhaar</p>
-          <p class="stat-value" id="stat-pending">—</p>
-          <p class="stat-sub" id="stat-pending-change">Loading…</p>
-        </article>
-        <article class="stat-card">
-          <p class="stat-label">Customers</p>
-          <p class="stat-value" id="stat-customers">—</p>
-          <p class="stat-sub" id="stat-customers-sub">Loading…</p>
-        </article>
-        <article class="stat-card">
-          <p class="stat-label">Entries today</p>
-          <p class="stat-value" id="stat-entries">—</p>
-          <p class="stat-sub" id="stat-entries-sub">Loading…</p>
-        </article>
+      <section class="summary" aria-label="Khata summary">
+        <div class="summary-main">
+          <p class="summary-label">Pending udhaar</p>
+          <p class="summary-figure" id="stat-pending">—</p>
+          <p class="summary-change" id="stat-pending-change">Loading…</p>
+        </div>
+        <dl class="summary-facts">
+          <div class="fact">
+            <dt>Customers</dt>
+            <dd class="fact-value" id="stat-customers">—</dd>
+            <dd class="fact-sub" id="stat-customers-sub">Loading…</dd>
+          </div>
+          <div class="fact">
+            <dt>Entries today</dt>
+            <dd class="fact-value" id="stat-entries">—</dd>
+            <dd class="fact-sub" id="stat-entries-sub">Loading…</dd>
+          </div>
+        </dl>
       </section>
 
-      <div class="cards-grid">
-        <section class="card table-card" id="khata" aria-labelledby="khata-title">
-          <header class="card-head">
-            <span class="card-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>
-            </span>
-            <div class="card-heading">
+      <div class="board-grid">
+        <div class="board-main">
+          <section class="card" id="khata" aria-labelledby="khata-title">
+            <header class="card-head">
               <h2 id="khata-title">Udhaar khata</h2>
               <p class="card-sub" id="khata-sub">Loading…</p>
-            </div>
-          </header>
-          <div class="table-scroll table-scroll--tall" tabindex="0" role="group" aria-labelledby="khata-title">
+            </header>
             <table class="data-table khata-table">
               <caption class="sr-only">Udhaar khata by customer</caption>
               <thead>
                 <tr>
                   <th scope="col">Customer</th>
+                  <th scope="col" class="col-bar"><span class="sr-only">Relative balance</span></th>
                   <th scope="col" class="num">Pending</th>
                 </tr>
               </thead>
               <tbody id="khata-body">
-                <tr class="empty-row"><td colspan="2" class="empty-cell">Loading khata…</td></tr>
+                <tr class="empty-row"><td colspan="3" class="empty-cell">Loading khata…</td></tr>
               </tbody>
             </table>
-          </div>
-        </section>
+          </section>
 
-        <section class="card table-card" id="stock" aria-labelledby="stock-title">
-          <header class="card-head">
-            <span class="card-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m7.5 4.27 9 5.15" /><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></svg>
-            </span>
-            <div class="card-heading">
+          <section class="card" id="stock" aria-labelledby="stock-title">
+            <header class="card-head">
               <h2 id="stock-title">Stock</h2>
               <p class="card-sub" id="stock-sub">Loading…</p>
-            </div>
-          </header>
-          <div class="table-scroll table-scroll--tall" tabindex="0" role="group" aria-labelledby="stock-title">
+            </header>
             <table class="data-table stock-table">
               <caption class="sr-only">Stock items</caption>
               <thead>
@@ -184,38 +186,18 @@
                 <tr class="empty-row"><td colspan="4" class="empty-cell">Loading stock…</td></tr>
               </tbody>
             </table>
-          </div>
+          </section>
+        </div>
+
+        <section class="card entries-card" id="entries" aria-labelledby="entries-title">
+          <header class="card-head">
+            <h2 id="entries-title">Recent entries</h2>
+          </header>
+          <ul class="entries-list" id="entries-body" aria-label="Recent entries">
+            <li class="empty-row">Loading entries…</li>
+          </ul>
         </section>
       </div>
-
-      <section class="card table-card" id="entries" aria-labelledby="entries-title">
-        <header class="card-head">
-          <span class="card-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
-          </span>
-          <div class="card-heading">
-            <h2 id="entries-title">Recent entries</h2>
-          </div>
-        </header>
-        <div class="table-scroll table-scroll--entries" tabindex="0" role="group" aria-labelledby="entries-title">
-          <table class="data-table entries-table">
-            <caption class="sr-only">Recent khata entries</caption>
-            <thead>
-              <tr>
-                <th scope="col" class="col-voice">Voice</th>
-                <th scope="col">Customer</th>
-                <th scope="col">Type</th>
-                <th scope="col" class="num">Amount</th>
-                <th scope="col" class="num">Paid</th>
-                <th scope="col">Time / Note</th>
-              </tr>
-            </thead>
-            <tbody id="entries-body">
-              <tr class="empty-row"><td colspan="6" class="empty-cell">Loading entries…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
     </div>
   </main>
 </body>
