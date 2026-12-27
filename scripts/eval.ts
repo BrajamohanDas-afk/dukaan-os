@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { addCreditEntry, customerKey, findCustomerByName, findItemStock, openDb, seedIfEmpty } from "../src/db.ts";
-import { handleUtterance, type VoiceResult } from "../src/agent.ts";
+import { handleUtterance, resetConversationState, type VoiceResult } from "../src/agent.ts";
 import { tts } from "../src/voice.ts";
 
 const REPORT_PATH = join(import.meta.dirname, "..", "docs", "eval-report.md");
@@ -36,6 +36,11 @@ interface Expect {
   balancePaise?: number;
   confirmationContains?: string;
   namesField?: { field: "customers" | "items"; values: string[] };
+  stockItem?: string;
+  stockQty?: number;
+  stockUnit?: string;
+  unitPricePaise?: number;
+  latestEntry?: { amountPaise?: number; paidPaise?: number; items?: Record<string, number> };
 }
 
 interface EvalCase {
@@ -44,6 +49,7 @@ interface EvalCase {
   ttsLang?: string;
   category: string;
   text: string;
+  before?: string[];
   setup?: (db: DatabaseSync) => void;
   expect: Expect;
 }
@@ -170,7 +176,7 @@ const CASES: EvalCase[] = [
     lang: "en-IN",
     category: "stock_in_new",
     text: "Add 24 bottles of Cold Coffee to stock at 30 rupees per bottle.",
-    expect: { tool: "record_stock_in" },
+    expect: { tool: "record_stock_in", stockItem: "Cold Coffee", stockQty: 24, stockUnit: "bottle", unitPricePaise: 3000 },
   },
   {
     id: 10,
@@ -252,14 +258,14 @@ const CASES: EvalCase[] = [
     lang: "te-IN",
     category: "stock_in_existing",
     text: "Stock లో 10 కిలో Flour చేర్చండి, ఒక కిలో 42 రూపాయలు.",
-    expect: { tool: "record_stock_in" },
+    expect: { tool: "record_stock_in", stockItem: "Flour", stockQty: 30, stockUnit: "kg", unitPricePaise: 4200 },
   },
   {
     id: 20,
     lang: "te-IN",
     category: "adjust_stock",
     text: "Sugar stock నుండి 2 కిలో తగ్గించండి, పాడైంది.",
-    expect: { tool: "adjust_stock" },
+    expect: { tool: "adjust_stock", stockItem: "Sugar", stockQty: 13, stockUnit: "kg" },
   },
   {
     id: 21,
@@ -394,9 +400,83 @@ const CASES: EvalCase[] = [
       confirmationContains: "payment corrected to ₹80",
     },
   },
+  {
+    id: 34,
+    lang: "en-IN",
+    category: "A1_stock_in_price_unit",
+    text: "Add 1 quintal of Rice to stock at 55 rupees per kg.",
+    expect: { tool: "record_stock_in", stockItem: "Rice", stockQty: 125, stockUnit: "kg", unitPricePaise: 5500 },
+  },
+  {
+    id: 35,
+    lang: "hi-IN",
+    category: "A2_first_name_query",
+    text: "Ramesh aur Sunita ka kitna udhaar baki hai?",
+    setup: (db) => {
+      setupCredit(db, "Ramesh Kumar", 10000);
+      setupCredit(db, "Sunita Sharma", 5000);
+    },
+    expect: {
+      tool: "get_udhaar",
+      namesField: { field: "customers", values: ["Ramesh", "Sunita"] },
+      confirmationContains: "₹150",
+    },
+  },
+  {
+    id: 36,
+    lang: "hi-IN",
+    category: "A4_item_correction",
+    text: "Ramesh ke bill mein rice 2 kilo nahi 1 kilo karo.",
+    setup: (db) => {
+      ensureCustomer(db, "Ramesh");
+      addCreditEntry(db, {
+        customer: "Ramesh",
+        items: [
+          { name: "Rice", qty: 2, unit: "kg" },
+          { name: "Oil", qty: 1, unit: "litre" },
+        ],
+        totalPaise: 25000,
+        paidPaise: 0,
+        rawUtterance: "eval setup: bill with rice and oil",
+      });
+    },
+    expect: {
+      tool: "correct_last_entry",
+      balanceCustomer: "Ramesh",
+      balancePaise: 19500,
+      latestEntry: { amountPaise: 19500, paidPaise: 0, items: { Rice: 1, Oil: 1 } },
+      confirmationContains: "₹195",
+    },
+  },
+  {
+    id: 37,
+    lang: "hi-IN",
+    category: "A6_natural_yes",
+    text: "haan kar do",
+    before: ["निखिल के खाते में 1 किलो चीनी लिख दो, 45 रुपये"],
+    expect: {
+      tool: "add_credit_entry",
+      customer: "निखिल",
+      totalPaise: 4500,
+      paidPaise: 0,
+      items: { Sugar: 1 },
+      confirmationContains: "₹45 added",
+    },
+  },
+  {
+    id: 38,
+    lang: "hi-IN",
+    category: "cash_sale_no_price",
+    text: "1 किलो चावल कैश में ले लो",
+    expect: {
+      tool: "add_credit_entry",
+      latestEntry: { amountPaise: 5500, paidPaise: 5500, items: { Rice: 1 } },
+      confirmationContains: "₹55 cash received",
+    },
+  },
 ];
 
-if (CASES.length !== 33) throw new Error(`expected 33 cases, found ${CASES.length}`);
+if (CASES.length !== 38) throw new Error(`expected 38 cases, found ${CASES.length}`);
 
 interface Check {
   name: string;
@@ -433,6 +513,13 @@ function numberFrom(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
   return null;
+}
+
+function paiseFromRupees(value: unknown): number | null {
+  const number = numberFrom(value);
+  if (number === null) return null;
+  const paise = Math.round(number * 100);
+  return Math.abs(number * 100 - paise) > 1e-6 ? null : paise;
 }
 
 function itemMap(db: DatabaseSync, rawItems: unknown): Record<string, number> | null {
@@ -484,24 +571,24 @@ function evaluateFields(db: DatabaseSync, c: EvalCase, result: VoiceResult): Che
   }
 
   if (expect.totalPaise !== undefined) {
-    const got = args !== null ? numberFrom(args.total_paise) : null;
+    const got = args !== null ? paiseFromRupees(args.total_rupees) : null;
     checks.push({
-      name: "total_paise",
+      name: "total_rupees",
       ok: got === expect.totalPaise,
-      detail: `total_paise got ${got === null ? "missing" : String(got)}, expected ${expect.totalPaise}`,
+      detail: `total_rupees got ${args?.total_rupees === undefined ? "missing" : JSON.stringify(args.total_rupees)} (${got ?? "invalid"} paise), expected ${expect.totalPaise} paise`,
     });
   }
 
   if (expect.paidPaise !== undefined) {
     let got: number | null = null;
     if (args !== null) {
-      const raw = args.paid_paise;
-      got = raw === undefined || raw === null ? 0 : numberFrom(raw);
+      const raw = args.paid_rupees;
+      got = raw === undefined || raw === null ? 0 : paiseFromRupees(raw);
     }
     checks.push({
-      name: "paid_paise",
+      name: "paid_rupees",
       ok: got === expect.paidPaise,
-      detail: `paid_paise got ${got === null ? "missing" : String(got)}, expected ${expect.paidPaise}`,
+      detail: `paid_rupees got ${got === null ? "missing" : String(got)} paise, expected ${expect.paidPaise} paise`,
     });
   }
 
@@ -510,14 +597,14 @@ function evaluateFields(db: DatabaseSync, c: EvalCase, result: VoiceResult): Che
     if (args !== null) {
       const raw =
         result.tool?.name === "correct_last_entry"
-          ? (args.new_amount_paise ?? args.new_paid_paise)
-          : args.amount_paise;
-      got = numberFrom(raw);
+          ? (args.new_amount_rupees ?? args.new_paid_rupees)
+          : args.amount_rupees;
+      got = paiseFromRupees(raw);
     }
     checks.push({
-      name: "amount_paise",
+      name: "amount_rupees",
       ok: got === expect.amountPaise,
-      detail: `amount_paise got ${got === null ? "missing" : String(got)}, expected ${expect.amountPaise}`,
+      detail: `amount_rupees got ${got === null ? "missing" : String(got)} paise, expected ${expect.amountPaise} paise`,
     });
   }
 
@@ -569,6 +656,78 @@ function evaluateFields(db: DatabaseSync, c: EvalCase, result: VoiceResult): Che
       ok,
       detail: `confirmation expected to contain "${expect.confirmationContains}", got "${result.confirmation}"`,
     });
+  }
+
+  if (expect.stockItem !== undefined) {
+    const stock = findItemStock(db, expect.stockItem);
+    checks.push({
+      name: "stock_item",
+      ok: stock !== null && norm(stock.name) === norm(expect.stockItem),
+      detail: `stock item got ${stock?.name ?? "missing"}, expected ${expect.stockItem}`,
+    });
+    if (stock !== null) {
+      if (expect.stockQty !== undefined) {
+        checks.push({
+          name: "stock_qty",
+          ok: stock.qty === expect.stockQty,
+          detail: `stock qty got ${stock.qty}, expected ${expect.stockQty}`,
+        });
+      }
+      if (expect.stockUnit !== undefined) {
+        checks.push({
+          name: "stock_unit",
+          ok: stock.unit === expect.stockUnit,
+          detail: `stock unit got ${stock.unit}, expected ${expect.stockUnit}`,
+        });
+      }
+      if (expect.unitPricePaise !== undefined) {
+        checks.push({
+          name: "unit_price_paise",
+          ok: stock.price_paise === expect.unitPricePaise,
+          detail: `unit price got ${stock.price_paise}, expected ${expect.unitPricePaise}`,
+        });
+      }
+    }
+  }
+
+  if (expect.latestEntry !== undefined) {
+    const row = db
+      .prepare("SELECT id, amount_paise, paid_paise FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1")
+      .get() as unknown as { id: number; amount_paise: number; paid_paise: number } | undefined;
+    if (expect.latestEntry.amountPaise !== undefined) {
+      checks.push({
+        name: "entry_amount_paise",
+        ok: row?.amount_paise === expect.latestEntry.amountPaise,
+        detail: `latest entry amount got ${row?.amount_paise ?? "missing"}, expected ${expect.latestEntry.amountPaise}`,
+      });
+    }
+    if (expect.latestEntry.paidPaise !== undefined) {
+      checks.push({
+        name: "entry_paid_paise",
+        ok: row?.paid_paise === expect.latestEntry.paidPaise,
+        detail: `latest entry paid got ${row?.paid_paise ?? "missing"}, expected ${expect.latestEntry.paidPaise}`,
+      });
+    }
+    if (expect.latestEntry.items !== undefined) {
+      let got: Record<string, number> | null = null;
+      if (row !== undefined) {
+        const itemRows = db
+          .prepare(
+            `SELECT i.name AS name, ei.qty AS qty
+               FROM entry_items ei JOIN items i ON i.id = ei.item_id
+              WHERE ei.entry_id = ?`,
+          )
+          .all(row.id) as unknown as { name: string; qty: number }[];
+        got = {};
+        for (const item of itemRows) got[norm(item.name)] = item.qty;
+      }
+      const expected = normalizeExpectedItems(expect.latestEntry.items);
+      checks.push({
+        name: "entry_items",
+        ok: got !== null && mapsEqual(got, expected),
+        detail: `latest entry items got ${got === null ? "missing" : JSON.stringify(got)}, expected ${JSON.stringify(expected)}`,
+      });
+    }
   }
 
   return checks;
@@ -653,10 +812,17 @@ async function main(): Promise<void> {
     try {
       seedIfEmpty(db);
       c.setup?.(db);
+      resetConversationState();
+      const sessionId = `eval-${c.id}`;
+      for (const earlier of c.before ?? []) {
+        const earlierRendered = await tts(apiKey, earlier, c.ttsLang ?? c.lang);
+        const earlierAudio = Buffer.from(earlierRendered.audioBase64, "base64");
+        await handleUtterance(db, apiKey, earlierAudio, null, sessionId);
+      }
       const rendered = await tts(apiKey, c.text, c.ttsLang ?? c.lang);
       const audio = Buffer.from(rendered.audioBase64, "base64");
       const start = performance.now();
-      const result = await handleUtterance(db, apiKey, audio);
+      const result = await handleUtterance(db, apiKey, audio, null, sessionId);
       const ms = Math.round(performance.now() - start);
 
       const checks = evaluateFields(db, c, result);

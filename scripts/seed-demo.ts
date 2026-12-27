@@ -1,4 +1,4 @@
-import { DB_PATH, openDb } from "../src/db.ts";
+import { DB_PATH, isPristineDb, openDb } from "../src/db.ts";
 
 interface DemoItem {
   name: string;
@@ -49,9 +49,8 @@ console.log(`seed:demo target: ${DB_PATH}`);
 const db = openDb(DB_PATH);
 
 if (process.argv.includes("--if-empty")) {
-  const existing = db.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
-  if (existing.n > 0) {
-    console.log(`seed:demo skipped: ${existing.n} customers already present`);
+  if (!isPristineDb(db)) {
+    console.log("seed:demo skipped: existing shop data or edited catalog found");
     db.close();
     process.exit(0);
   }

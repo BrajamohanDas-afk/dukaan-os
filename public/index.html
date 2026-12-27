@@ -153,7 +153,7 @@
           <dd>11</dd>
         </div>
       </dl>
-      <p class="proof-caption">Measured on the repository's 33-case synthetic eval (2026-12-26).</p>
+      <p class="proof-caption">Measured on the repository's then 33-case synthetic eval (2026-12-26, commit 6b1f738; the audit branch adds 5 more cases and has not been rerun).</p>
     </div>
   </section>
 
@@ -460,7 +460,7 @@
 
         <div class="limits">
           <h3>Limitations</h3>
-          <p>One Bengali eval case returns the customer name in Latin script, so the app asks to confirm a new customer as a safe fallback. Bulk clear-all-stock is not supported. One store per SQLite file. Audio is sent to Sarvam for processing and is not stored by the app.</p>
+          <p>One Bengali eval case returns the customer name in Latin script, so the app asks to confirm a new customer as a safe fallback. Bulk clear-all-stock is supported and asks for yes or no first. One store per SQLite database; the hosted demo resets on restart. Audio is sent to Sarvam for processing and is not stored by the app.</p>
         </div>
       </div>
 
@@ -543,7 +543,7 @@
             <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
           <div class="faq-answer">
-            <p>Yes. Speech, model and voice calls run on Sarvam; the khata stays in local SQLite.</p>
+            <p>Yes. Speech, model and voice calls run on Sarvam; the khata stays in SQLite on the server (the hosted demo resets when the server restarts).</p>
           </div>
         </details>
         <details>
@@ -570,7 +570,7 @@
             <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
           <div class="faq-answer">
-            <p>Not yet. Adjust one item at a time; bulk clear is on the roadmap.</p>
+            <p>Yes. Say "remove all stock" and confirm with yes; the app asks first and then sets every item to 0.</p>
           </div>
         </details>
         <details>
@@ -579,7 +579,7 @@
             <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
           <div class="faq-answer">
-            <p>Not yet. Single-store, single-user prototype.</p>
+            <p>Not yet. Single-store prototype with one shared shop PIN.</p>
           </div>
         </details>
         <details>

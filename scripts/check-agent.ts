@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { addCreditEntry, findCustomerByName, getStock, openDb, recordStockIn, seedIfEmpty } from "../src/db.ts";
+import { addCreditEntry, findCustomerByName, getStock, getUdhaarFor, openDb, recordStockIn, seedIfEmpty } from "../src/db.ts";
 import { classifyConfirmation, handleUtterance, isPlausiblePersonName, type VoiceResult } from "../src/agent.ts";
-import { resolveResponseLanguage } from "../src/voice.ts";
+import { classifyIntent, numbersMatch, resolveResponseLanguage, synthesize } from "../src/voice.ts";
 
 // --- isPlausiblePersonName ---
 assert.equal(isPlausiblePersonName("रमेश"), true);
@@ -16,6 +16,12 @@ assert.equal(isPlausiblePersonName("In that also add 1 kg of rice and 5 packets 
 assert.equal(isPlausiblePersonName("Ramesh 2kg"), false);
 assert.equal(isPlausiblePersonName("Ramesh, add"), false);
 assert.equal(isPlausiblePersonName("one two three four five"), false);
+// B7: shop names with hyphens, digits and item words; bare item name still refused
+assert.equal(isPlausiblePersonName("Chai wala"), true);
+assert.equal(isPlausiblePersonName("Sharma-ji"), true);
+assert.equal(isPlausiblePersonName("Flat 302 aunty"), true);
+assert.equal(isPlausiblePersonName("Sugar"), true);
+assert.equal(isPlausiblePersonName("Ramesh 2kg"), false);
 console.log("isPlausiblePersonName ok");
 
 // --- resolveResponseLanguage ---
@@ -43,6 +49,10 @@ assert.equal(resolveResponseLanguage("haan", "ta-IN", null, "ta-IN"), "ta-IN");
 assert.equal(resolveResponseLanguage("Give me the stock", null, null, "ta-IN"), "en-IN");
 assert.equal(resolveResponseLanguage("", "en-IN", null, "hi-IN"), "hi-IN");
 assert.equal(resolveResponseLanguage("Give me the stock", "en-IN", "ta-IN", "hi-IN"), "ta-IN");
+// B13: Devanagari + detected Marathi speaks Marathi, not Hindi
+assert.equal(resolveResponseLanguage("रमेश", "mr-IN", null, null), "mr-IN");
+assert.equal(resolveResponseLanguage("रमेश", "hi-IN", null, null), "hi-IN");
+assert.equal(resolveResponseLanguage("रमेश", "mr-IN", "hi-IN", null), "hi-IN");
 console.log("resolveResponseLanguage ok");
 
 // --- mocked network ---
@@ -62,9 +72,22 @@ interface CapturedChatBody {
 
 let mockTranscript = "";
 let mockIntent = "chatter";
+let mockConfidence = 0.9;
+let mockSttLanguage = "en-IN";
 let mockToolCall: MockToolCall | null = null;
+let mockToolCallsList: MockToolCall[] | null = null;
 const capturedChatBodies: CapturedChatBody[] = [];
 let chatCallCount = 0;
+let intentCallCount = 0;
+let sttCallCount = 0;
+let mockSttFailures = 0;
+let mockIntentFailures = 0;
+let mockChatFailures = 0;
+let mockTtsStatus = 200;
+let mockTranslateText: string | null = null;
+let lastSttKeyterms: string[] | null = null;
+const capturedTtsTexts: { text: string; language_code?: string | undefined }[] = [];
+let allFetchHadSignal = true;
 
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
@@ -74,20 +97,49 @@ function jsonResponse(payload: unknown): Response {
 }
 
 const mockFetch: typeof fetch = async (input, init) => {
+  if (!init || init.signal === undefined || init.signal === null) allFetchHadSignal = false;
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const path = new URL(url).pathname;
   if (path === "/speech-to-text") {
-    return jsonResponse({ transcript: mockTranscript, language_code: "en-IN" });
+    sttCallCount += 1;
+    if (mockSttFailures > 0) {
+      mockSttFailures -= 1;
+      return new Response("stt unavailable", { status: 503 });
+    }
+    lastSttKeyterms = null;
+    if (init?.body instanceof FormData) {
+      const raw = init.body.get("keyterms");
+      if (typeof raw === "string") {
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.every((term): term is string => typeof term === "string")) {
+            lastSttKeyterms = parsed;
+          }
+        } catch {
+          lastSttKeyterms = null;
+        }
+      }
+    }
+    return jsonResponse({ transcript: mockTranscript, language_code: mockSttLanguage });
   }
   if (path === "/v2/systemone") {
-    return jsonResponse({ answers: { intent: { choice: mockIntent, confidence: 0.9 } } });
+    intentCallCount += 1;
+    if (mockIntentFailures > 0) {
+      mockIntentFailures -= 1;
+      return new Response("intent unavailable", { status: 503 });
+    }
+    return jsonResponse({ answers: { intent: { choice: mockIntent, confidence: mockConfidence } } });
   }
   if (path === "/v2/chat/completions") {
     chatCallCount += 1;
+    if (mockChatFailures > 0) {
+      mockChatFailures -= 1;
+      return new Response("chat unavailable", { status: 503 });
+    }
     const bodyText = typeof init?.body === "string" ? init.body : "";
     capturedChatBodies.push(JSON.parse(bodyText) as CapturedChatBody);
-    const tool = mockToolCall;
-    if (tool === null) {
+    const tools = mockToolCallsList ?? (mockToolCall !== null ? [mockToolCall] : []);
+    if (tools.length === 0) {
       return jsonResponse({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] });
     }
     return jsonResponse({
@@ -96,7 +148,7 @@ const mockFetch: typeof fetch = async (input, init) => {
           message: {
             role: "assistant",
             content: null,
-            tool_calls: [{ id: "call_1", type: "function", function: tool }],
+            tool_calls: tools.map((tool, index) => ({ id: `call_${index + 1}`, type: "function", function: tool })),
           },
           finish_reason: "tool_calls",
         },
@@ -105,9 +157,16 @@ const mockFetch: typeof fetch = async (input, init) => {
   }
   if (path === "/translate") {
     const parsed = typeof init?.body === "string" ? (JSON.parse(init.body) as { input?: string }) : {};
-    return jsonResponse({ translated_text: parsed.input ?? "" });
+    return jsonResponse({ translated_text: mockTranslateText !== null ? mockTranslateText : (parsed.input ?? "") });
   }
   if (path === "/text-to-speech") {
+    if (mockTtsStatus !== 200) {
+      return new Response("service unavailable", { status: mockTtsStatus });
+    }
+    if (typeof init?.body === "string") {
+      const parsed = JSON.parse(init.body) as { text?: string; language_code?: string };
+      capturedTtsTexts.push({ text: parsed.text ?? "", language_code: parsed.language_code });
+    }
     return jsonResponse({ audios: ["AA=="] });
   }
   throw new Error(`unexpected fetch path: ${path}`);
@@ -118,6 +177,14 @@ function configureMock(transcript: string, intent: string, tool: MockToolCall | 
   mockTranscript = transcript;
   mockIntent = intent;
   mockToolCall = tool;
+  mockToolCallsList = null;
+}
+
+function configureMockTools(transcript: string, intent: string, tools: MockToolCall[]): void {
+  mockTranscript = transcript;
+  mockIntent = intent;
+  mockToolCallsList = tools;
+  mockToolCall = null;
 }
 
 async function speak(db: DatabaseSync): Promise<VoiceResult> {
@@ -195,7 +262,7 @@ recordStockIn(db, { item: "Maggie", qty: 10, unit: "pack", unitPricePaise: 0, ra
 assert.equal(getStock(db, "Maggie")[0]?.price_paise, 0);
 configureMock("Update the price of Maggie of one packet to ₹20.", "stock_adjust", {
   name: "set_item_price",
-  arguments: JSON.stringify({ item: "Maggie", unit_price_paise: 2000 }),
+  arguments: JSON.stringify({ item: "Maggie", unit_price_rupees: 20 }),
 });
 reply = await speak(db);
 assert.equal(getStock(db, "Maggie")[0]?.price_paise, 2000);
@@ -236,7 +303,7 @@ console.log("adjust_stock zero delta ok");
 // (6) pending confirmations are isolated per session
 configureMock("SessionTestUser bought 1 kg rice for 50 rupees", "credit", {
   name: "add_credit_entry",
-  arguments: JSON.stringify({ customer: "SessionTestUser", items: [{ name: "Rice", qty: 1, unit: "kg" }], total_paise: 5000 }),
+  arguments: JSON.stringify({ customer: "SessionTestUser", items: [{ name: "Rice", qty: 1, unit: "kg" }], total_rupees: 50 }),
 });
 const promptA = await handleUtterance(db, "test-key", Buffer.from("fake-audio"), null, "session-a");
 assert.ok(promptA.confirmation.includes("new customer"), `session-a prompt was: ${promptA.confirmation}`);
@@ -262,8 +329,8 @@ configureMock("Add 1 kg Sugar to Mohan's khata, 45 rupees", "credit", {
   arguments: JSON.stringify({
     customer: "Mohan",
     items: [{ name: "Sugar", qty: 1, unit: "kg" }],
-    total_paise: 4500,
-    paid_paise: 0,
+    total_rupees: 45,
+    paid_rupees: 0,
   }),
 });
 reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "amb");
@@ -284,8 +351,8 @@ configureMock("2 kg sugar cash, 90 rupees", "credit", {
   name: "add_credit_entry",
   arguments: JSON.stringify({
     items: [{ name: "Sugar", qty: 2, unit: "kg" }],
-    total_paise: 9000,
-    paid_paise: 9000,
+    total_rupees: 90,
+    paid_rupees: 90,
   }),
 });
 reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "walkin");
@@ -296,8 +363,8 @@ configureMock("1 kg rice udhaar", "credit", {
   name: "add_credit_entry",
   arguments: JSON.stringify({
     items: [{ name: "Rice", qty: 1, unit: "kg" }],
-    total_paise: 5500,
-    paid_paise: 0,
+    total_rupees: 55,
+    paid_rupees: 0,
   }),
 });
 reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "walkin");
@@ -319,8 +386,8 @@ addCreditEntry(retryDb, {
 const bigFlourArgs = JSON.stringify({
   customer: "Ramesh",
   items: [{ name: "Flour", qty: 100, unit: "kg" }],
-  total_paise: 420000,
-  paid_paise: 0,
+  total_rupees: 4200,
+  paid_rupees: 0,
 });
 configureMock("Ramesh ko 100 kg flour udhaar", "credit", { name: "add_credit_entry", arguments: bigFlourArgs });
 reply = await handleUtterance(retryDb, "test-key", Buffer.from("fake-audio"), null, "retry");
@@ -338,8 +405,8 @@ configureMock("2 litre coconut oil udhaar, 600 rupees", "credit", {
   arguments: JSON.stringify({
     customer: "Ramesh",
     items: [{ name: "Coconut Oil", qty: 2, unit: "litre" }],
-    total_paise: 60000,
-    paid_paise: 0,
+    total_rupees: 600,
+    paid_rupees: 0,
   }),
 });
 const sugDb = openDb(":memory:");
@@ -358,14 +425,22 @@ assert.equal(getStock(sugDb, "Oil")[0]?.qty, 12);
 sugDb.close();
 console.log("product suggestion ok");
 
-// (11) strict confirmations: a yes word inside a longer sentence is not a yes
+// (11) strict confirmations: a yes word plus short fillers is a yes; a sentence is not
 assert.equal(classifyConfirmation("haan"), "yes");
 assert.equal(classifyConfirmation("haan ji"), "yes");
-assert.equal(classifyConfirmation("haan, jod do"), null);
+assert.equal(classifyConfirmation("haan, jod do"), "yes");
 assert.equal(classifyConfirmation("हाँ, जोड़ दो"), "yes");
 assert.equal(classifyConfirmation("Ramesh ke khate mein 1 kilo cheeni bhi add karo"), null);
 assert.equal(classifyConfirmation("haan Ramesh ke khate mein 1 kilo cheeni add karo"), null);
-assert.equal(classifyConfirmation("haan add karo"), null);
+assert.equal(classifyConfirmation("haan add karo"), "yes");
+// A6 natural yes/no fillers
+for (const yes of ["Haan kar do", "haan likh do", "haan bhai", "yes please", "yes add them", "हाँ कर दो"]) {
+  assert.equal(classifyConfirmation(yes), "yes", `expected yes: ${yes}`);
+}
+for (const no of ["nahi rehne do", "no thanks"]) {
+  assert.equal(classifyConfirmation(no), "no", `expected no: ${no}`);
+}
+assert.equal(classifyConfirmation("Haan nahi rehne do"), "ambiguous");
 const pendingDb = openDb(":memory:");
 seedIfEmpty(pendingDb);
 addCreditEntry(pendingDb, {
@@ -380,26 +455,36 @@ configureMock("Suresh ke khate mein 1 kg cheeni likh do, 55 rupaye", "credit", {
   arguments: JSON.stringify({
     customer: "Suresh",
     items: [{ name: "Sugar", qty: 1, unit: "kg" }],
-    total_paise: 5500,
-    paid_paise: 0,
+    total_rupees: 55,
+    paid_rupees: 0,
   }),
 });
 reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
 assert.ok(reply.confirmation.includes("Suresh is a new customer"), `Suresh prompt was: ${reply.confirmation}`);
-configureMock("haan Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", {
+const rameshSaleMock = {
   name: "add_credit_entry",
   arguments: JSON.stringify({
     customer: "Ramesh",
     items: [{ name: "Sugar", qty: 1, unit: "kg" }],
-    total_paise: 4500,
-    paid_paise: 0,
+    total_rupees: 45,
+    paid_rupees: 0,
   }),
-});
+};
+// A reply that starts with a yes word but continues as a sentence keeps waiting.
+configureMock("haan Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", rameshSaleMock);
+reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
+assert.ok(reply.confirmation.includes("Please say yes to confirm"), `retry reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(pendingDb, "Suresh"), null);
+assert.equal(getStock(pendingDb, "Sugar")[0]?.qty, 15);
+// A new command (no leading yes/no) replaces the waiting sale and never confirms it.
+configureMock("Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", rameshSaleMock);
 reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
 assert.ok(reply.confirmation.includes("Ramesh's khata"), `new sale reply was: ${reply.confirmation}`);
 assert.equal(findCustomerByName(pendingDb, "Suresh"), null, "the pending Suresh sale must not be saved");
 assert.equal(findCustomerByName(pendingDb, "Ramesh")?.name, "Ramesh");
 assert.equal(getStock(pendingDb, "Sugar")[0]?.qty, 14);
+// B12: replacing a waiting action says it was not saved
+assert.ok(reply.confirmation.includes("previous waiting request was not saved"), `drop notice was: ${reply.confirmation}`);
 pendingDb.close();
 console.log("strict confirmation pending sale ok");
 
@@ -422,8 +507,8 @@ configureMock("2 kilo cheeni cash, 90 rupaye", "credit", {
   arguments: JSON.stringify({
     customer: "",
     items: [{ name: "Sugar", qty: 2, unit: "kg" }],
-    total_paise: 9000,
-    paid_paise: 9000,
+    total_rupees: 90,
+    paid_rupees: 90,
   }),
 });
 reply = await handleUtterance(cashDb, "test-key", Buffer.from("fake-audio"), null, "cash");
@@ -449,6 +534,432 @@ assert.ok(reply.confirmation.includes("Did you mean Oil?"), `unknown no-price re
 assert.ok(!reply.confirmation.includes("I did not hear the price"), `should not ask for price first: ${reply.confirmation}`);
 oilDb.close();
 console.log("unknown product before price ok");
+
+// (14) A2/A4/A6/A1/A3/B4 agent flows
+// A3: a voice failure after a write returns text + audio_failed, and saves only once
+const a3Db = openDb(":memory:");
+seedIfEmpty(a3Db);
+addCreditEntry(a3Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("Ramesh bought 2 kg rice for 110 rupees", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    total_rupees: 110,
+    paid_rupees: 0,
+  }),
+});
+mockTtsStatus = 503;
+reply = await handleUtterance(a3Db, "test-key", Buffer.from("fake-audio"), null, "a3");
+mockTtsStatus = 200;
+assert.equal(reply.audio_base64, "");
+assert.equal(reply.audio_failed, true);
+assert.ok(reply.confirmation.includes("₹110"), `A3 reply was: ${reply.confirmation}`);
+const a3Entries = a3Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number };
+assert.equal(a3Entries.n, 2);
+assert.equal(getStock(a3Db, "Rice")[0]?.qty, 23);
+a3Db.close();
+console.log("A3 audio failure text ok");
+
+// A2: first-name sale uses the full saved name; two names asks; multi-name query answers both
+const a2AgentDb = openDb(":memory:");
+seedIfEmpty(a2AgentDb);
+addCreditEntry(a2AgentDb, { customer: "Ramesh Kumar", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+addCreditEntry(a2AgentDb, { customer: "Sunita Sharma", items: [], totalPaise: 5000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("Ramesh ko 3 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 3, unit: "kg" }],
+    total_rupees: 135,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("Ramesh Kumar's khata"), `A2 sale reply was: ${reply.confirmation}`);
+configureMock("Ramesh aur Sunita ka kitna udhaar baki hai", "query_udhaar", {
+  name: "get_udhaar",
+  arguments: JSON.stringify({ customers: ["Ramesh", "Sunita"] }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("Ramesh Kumar") && reply.confirmation.includes("Sunita Sharma"), `A2 query was: ${reply.confirmation}`);
+assert.ok(reply.confirmation.includes("₹235") && reply.confirmation.includes("₹50"), `A2 balances were: ${reply.confirmation}`);
+addCreditEntry(a2AgentDb, { customer: "Ramesh Sharma", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+const a2EntriesBefore = (a2AgentDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+configureMock("Ramesh ko 1 kg rice udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 1, unit: "kg" }],
+    total_rupees: 55,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("more than one customer"), `A2 ambiguous reply was: ${reply.confirmation}`);
+const a2EntriesAfter = (a2AgentDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+assert.equal(a2EntriesAfter, a2EntriesBefore);
+configureMock("new customer Ramesh ko 2 kg flour udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Flour", qty: 2, unit: "kg" }],
+    total_rupees: 84,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("Ramesh's khata"), `A2 explicit new reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(a2AgentDb, "Ramesh")?.name, "Ramesh");
+a2AgentDb.close();
+console.log("A2 first name and ambiguity ok");
+
+// A4: item correction through the tool keeps other items
+const a4AgentDb = openDb(":memory:");
+seedIfEmpty(a4AgentDb);
+addCreditEntry(a4AgentDb, {
+  customer: "Ramesh",
+  items: [
+    { name: "Rice", qty: 2, unit: "kg" },
+    { name: "Oil", qty: 1, unit: "litre" },
+  ],
+  totalPaise: 25000,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+configureMock("Ramesh ka rice 1 kg kar do", "correct", {
+  name: "correct_last_entry",
+  arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+});
+reply = await handleUtterance(a4AgentDb, "test-key", Buffer.from("fake-audio"), null, "a4");
+assert.ok(reply.confirmation.includes("₹195"), `A4 reply was: ${reply.confirmation}`);
+configureMock("Ramesh ke bill se oil hata do", "correct", {
+  name: "correct_last_entry",
+  arguments: JSON.stringify({ customer: "Ramesh", remove_items: ["Oil"] }),
+});
+reply = await handleUtterance(a4AgentDb, "test-key", Buffer.from("fake-audio"), null, "a4");
+assert.ok(reply.confirmation.includes("₹55"), `A4 remove reply was: ${reply.confirmation}`);
+a4AgentDb.close();
+console.log("A4 item correction tool ok");
+
+// A6: natural yes confirms; natural no cancels
+for (const [phrase, expected] of [["haan kar do", "Mohan's khata"], ["nahi rehne do", "Cancelled."]] as const) {
+  const a6Db = openDb(":memory:");
+  seedIfEmpty(a6Db);
+  configureMock("Add 2 kg Sugar to Gopal's khata, 90 rupees", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Gopal",
+      items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+      total_rupees: 90,
+      paid_rupees: 0,
+    }),
+  });
+  reply = await handleUtterance(a6Db, "test-key", Buffer.from("fake-audio"), null, `a6-${phrase}`);
+  assert.ok(reply.confirmation.includes("new customer"), `A6 prompt was: ${reply.confirmation}`);
+  configureMock(phrase, "chatter", null);
+  reply = await handleUtterance(a6Db, "test-key", Buffer.from("fake-audio"), null, `a6-${phrase}`);
+  assert.ok(reply.confirmation.includes(expected === "Mohan's khata" ? "Gopal's khata" : expected), `A6 reply for ${phrase}: ${reply.confirmation}`);
+  if (phrase.startsWith("haan")) {
+    assert.equal(getStock(a6Db, "Sugar")[0]?.qty, 13);
+  } else {
+    assert.equal(findCustomerByName(a6Db, "Gopal"), null);
+    assert.equal(getStock(a6Db, "Sugar")[0]?.qty, 15);
+  }
+  a6Db.close();
+}
+console.log("A6 natural yes/no ok");
+
+// A1: large price change asks yes/no before writing
+const a1AgentDb = openDb(":memory:");
+seedIfEmpty(a1AgentDb);
+configureMock("Sugar 1 kg stock mein daalo, 100 rupaye kilo", "stock_in", {
+  name: "record_stock_in",
+  arguments: JSON.stringify({ item: "Sugar", qty: 1, unit: "kg", unit_price_rupees: 100 }),
+});
+reply = await handleUtterance(a1AgentDb, "test-key", Buffer.from("fake-audio"), null, "a1");
+assert.ok(reply.confirmation.includes("more than 50%"), `A1 price prompt was: ${reply.confirmation}`);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.price_paise, 4500);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.qty, 15);
+configureMock("haan", "chatter", null);
+reply = await handleUtterance(a1AgentDb, "test-key", Buffer.from("fake-audio"), null, "a1");
+assert.ok(reply.confirmation.includes("Sugar"), `A1 confirm reply was: ${reply.confirmation}`);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.price_paise, 10000);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.qty, 16);
+a1AgentDb.close();
+console.log("A1 price change confirmation ok");
+
+// B4: part-paid correction explains the paid amount problem
+const b4AgentDb = openDb(":memory:");
+seedIfEmpty(b4AgentDb);
+addCreditEntry(b4AgentDb, {
+  customer: "Suresh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 8000,
+  rawUtterance: "seed",
+});
+configureMock("Suresh ka rice 1 kg kar do", "correct", {
+  name: "correct_last_entry",
+  arguments: JSON.stringify({ customer: "Suresh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+});
+reply = await handleUtterance(b4AgentDb, "test-key", Buffer.from("fake-audio"), null, "b4");
+assert.ok(
+  reply.confirmation.includes("paid amount ₹80") && reply.confirmation.includes("₹55") && reply.confirmation.includes("How much was paid?"),
+  `B4 reply was: ${reply.confirmation}`,
+);
+b4AgentDb.close();
+console.log("B4 part-paid message ok");
+
+// B3: repeats are detected by recording id, not content
+const b3Db = openDb(":memory:");
+seedIfEmpty(b3Db);
+addCreditEntry(b3Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("Ramesh ko 1 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(b3Db, "test-key", Buffer.from("fake-audio"), null, "b3", "rec-b3-1");
+assert.equal(reply.duplicate, undefined);
+assert.equal((b3Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, 2);
+assert.equal(getStock(b3Db, "Sugar")[0]?.qty, 14);
+reply = await handleUtterance(b3Db, "test-key", Buffer.from("fake-audio"), null, "b3", "rec-b3-1");
+assert.equal(reply.duplicate, true);
+assert.equal((b3Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, 2);
+assert.equal(getStock(b3Db, "Sugar")[0]?.qty, 14);
+reply = await handleUtterance(b3Db, "test-key", Buffer.from("fake-audio"), null, "b3", "rec-b3-2");
+assert.equal(reply.duplicate, undefined);
+assert.equal((b3Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, 3);
+assert.equal(getStock(b3Db, "Sugar")[0]?.qty, 13);
+b3Db.close();
+console.log("B3 recording idempotency ok");
+
+// B7: common shop names allowed; bare item name refused
+const b7Db = openDb(":memory:");
+seedIfEmpty(b7Db);
+configureMock("Chai wala ko 1 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Chai wala",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(b7Db, "test-key", Buffer.from("fake-audio"), null, "b7");
+assert.ok(reply.confirmation.includes("Chai wala is a new customer"), `B7 shop name reply was: ${reply.confirmation}`);
+configureMock("haan", "chatter", null);
+reply = await handleUtterance(b7Db, "test-key", Buffer.from("fake-audio"), null, "b7");
+assert.ok(reply.confirmation.includes("Chai wala's khata"), `B7 confirm reply was: ${reply.confirmation}`);
+configureMock("Sugar ko 1 kg chini udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Sugar",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45,
+    paid_rupees: 0,
+  }),
+});
+const b7EntriesBefore = (b7Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+reply = await handleUtterance(b7Db, "test-key", Buffer.from("fake-audio"), null, "b7");
+assert.ok(reply.confirmation.includes("did not catch the customer name"), `B7 bare item reply was: ${reply.confirmation}`);
+assert.equal((b7Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, b7EntriesBefore);
+b7Db.close();
+console.log("B7 shop names ok");
+
+// B10: two tool calls run in order; a question keeps the earlier save
+const b10Db = openDb(":memory:");
+seedIfEmpty(b10Db);
+addCreditEntry(b10Db, { customer: "Ramesh", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+addCreditEntry(b10Db, { customer: "Sunita", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+configureMockTools("Ramesh ko 1 kg sugar udhaar aur Sunita ne 20 rupaye diye", "credit", [
+  {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  },
+  { name: "record_payment", arguments: JSON.stringify({ customer: "Sunita", amount_rupees: 20 }) },
+]);
+reply = await handleUtterance(b10Db, "test-key", Buffer.from("fake-audio"), null, "b10");
+assert.ok(reply.confirmation.includes("Ramesh's khata"), `B10 sale part was: ${reply.confirmation}`);
+assert.ok(reply.confirmation.includes("Sunita paid ₹20"), `B10 payment part was: ${reply.confirmation}`);
+assert.equal(getStock(b10Db, "Sugar")[0]?.qty, 14);
+assert.equal(findCustomerByName(b10Db, "Sunita")?.name, "Sunita");
+assert.equal(getUdhaarFor(b10Db, ["Ramesh"]).rows[0]?.balancePaise, 14500);
+assert.equal(getUdhaarFor(b10Db, ["Sunita"]).rows[0]?.balancePaise, 8000);
+configureMockTools("Ramesh ko 2 kg sugar aur Mohan ne 10 rupaye diye", "credit", [
+  {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+      total_rupees: 90,
+      paid_rupees: 0,
+    }),
+  },
+  { name: "record_payment", arguments: JSON.stringify({ customer: "Mohan", amount_rupees: 10 }) },
+]);
+reply = await handleUtterance(b10Db, "test-key", Buffer.from("fake-audio"), null, "b10b");
+assert.ok(reply.confirmation.includes("Ramesh's khata"), `B10b saved part was: ${reply.confirmation}`);
+assert.ok(reply.confirmation.includes("earlier actions were saved"), `B10b saved note was: ${reply.confirmation}`);
+assert.ok(reply.confirmation.includes("Mohan is a new customer"), `B10b waiting part was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(b10Db, "Mohan"), null);
+assert.equal(getStock(b10Db, "Sugar")[0]?.qty, 12);
+b10Db.close();
+console.log("B10 multiple tool calls ok");
+
+// B11: chatter skips the chat model only at high confidence
+const b11Db = openDb(":memory:");
+seedIfEmpty(b11Db);
+configureMock("Ramesh ko 1 kg sugar udhaar", "chatter", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45,
+    paid_rupees: 0,
+  }),
+});
+mockConfidence = 0.2;
+reply = await handleUtterance(b11Db, "test-key", Buffer.from("fake-audio"), null, "b11");
+assert.ok(reply.confirmation.includes("Ramesh is a new customer"), `B11 low confidence reply was: ${reply.confirmation}`);
+mockConfidence = 0.9;
+configureMock("hello", "chatter", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(b11Db, "test-key", Buffer.from("fake-audio"), null, "b11");
+assert.ok(reply.confirmation.includes("could not do that"), `B11 high confidence reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(b11Db, "Ramesh"), null);
+b11Db.close();
+console.log("B11 chatter confidence ok");
+
+// B13: Marathi detected with Devanagari gives Marathi response language
+const b13Db = openDb(":memory:");
+seedIfEmpty(b13Db);
+mockSttLanguage = "mr-IN";
+configureMock("रमेश", "chatter", null);
+reply = await handleUtterance(b13Db, "test-key", Buffer.from("fake-audio"), null, "b13");
+mockSttLanguage = "en-IN";
+assert.equal(reply.language_code, "mr-IN");
+b13Db.close();
+console.log("B13 Marathi language ok");
+
+// B14: STT/intent retry once; chat does not retry; every call has a timeout signal
+const b14Db = openDb(":memory:");
+seedIfEmpty(b14Db);
+mockSttFailures = 1;
+const sttBefore = sttCallCount;
+configureMock("hello", "chatter", null);
+reply = await handleUtterance(b14Db, "test-key", Buffer.from("fake-audio"), null, "b14");
+assert.equal(sttCallCount - sttBefore, 2);
+assert.ok(reply.confirmation.includes("could not do that"));
+mockIntentFailures = 1;
+const intentBefore = intentCallCount;
+const b14Intent = await classifyIntent("test-key", "hello");
+assert.equal(intentCallCount - intentBefore, 2);
+assert.equal(b14Intent.intent, "chatter");
+configureMock("Ramesh ko 1 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45,
+    paid_rupees: 0,
+  }),
+});
+mockChatFailures = 1;
+const chatBefore = chatCallCount;
+let chatThrew = false;
+try {
+  await handleUtterance(b14Db, "test-key", Buffer.from("fake-audio"), null, "b14chat");
+} catch {
+  chatThrew = true;
+}
+assert.equal(chatThrew, true);
+assert.equal(chatCallCount - chatBefore, 1);
+assert.equal((b14Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, 0);
+assert.equal(allFetchHadSignal, true);
+b14Db.close();
+console.log("B14 timeouts and retry policy ok");
+
+// B16: tool amounts are rupees converted to paise; >2 decimals rejected
+const b16Db = openDb(":memory:");
+seedIfEmpty(b16Db);
+addCreditEntry(b16Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("Ramesh ko 1 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_rupees: 45.5,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(b16Db, "test-key", Buffer.from("fake-audio"), null, "b16");
+assert.ok(reply.confirmation.includes("₹45.50"), `B16 decimal reply was: ${reply.confirmation}`);
+const b16Row = b16Db.prepare("SELECT amount_paise FROM entries ORDER BY id DESC LIMIT 1").get() as unknown as { amount_paise: number };
+assert.equal(b16Row.amount_paise, 4550);
+const b16EntriesBefore = (b16Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+configureMock("Ramesh ko 2 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+    total_rupees: 90.123,
+    paid_rupees: 0,
+  }),
+});
+reply = await handleUtterance(b16Db, "test-key", Buffer.from("fake-audio"), null, "b16");
+assert.ok(reply.confirmation.includes("at most two decimals"), `B16 decimals reply was: ${reply.confirmation}`);
+assert.equal((b16Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, b16EntriesBefore);
+b16Db.close();
+console.log("B16 rupee amounts ok");
+
+// C12: item and customer names are sent as REST speech-to-text keyterms
+const c12Db = openDb(":memory:");
+seedIfEmpty(c12Db);
+addCreditEntry(c12Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("hello", "chatter", null);
+reply = await handleUtterance(c12Db, "test-key", Buffer.from("fake-audio"), null, "c12");
+const c12Terms = lastSttKeyterms as string[] | null;
+assert.ok(c12Terms !== null && c12Terms.includes("Flour") && c12Terms.includes("Ramesh"), `C12 keyterms: ${JSON.stringify(c12Terms)}`);
+assert.ok(c12Terms !== null && c12Terms.length <= 50);
+c12Db.close();
+console.log("C12 keyterms ok");
+
+// C6: translated numbers are checked against the original
+assert.equal(numbersMatch("₹180 added. Total ₹1,234.50", "₹१८० जोड़ा। कुल ₹1,234.50"), true);
+assert.equal(numbersMatch("₹180 added", "₹108 added"), false);
+assert.equal(numbersMatch("₹180 added", "₹180 added"), true);
+capturedTtsTexts.length = 0;
+mockTranslateText = "₹108 added";
+const c6Bad = await synthesize("test-key", "₹180 added", "hi-IN");
+assert.equal(c6Bad.spokenText, "₹180 added");
+assert.equal(c6Bad.language, "en-IN");
+assert.equal(capturedTtsTexts.at(-1)?.text, "₹180 added");
+assert.equal(capturedTtsTexts.at(-1)?.language_code, "en-IN");
+capturedTtsTexts.length = 0;
+mockTranslateText = "₹१८० added";
+const c6Good = await synthesize("test-key", "₹180 added", "hi-IN");
+assert.equal(c6Good.spokenText, "₹१८० added");
+assert.equal(c6Good.language, "hi-IN");
+mockTranslateText = null;
+console.log("C6 translated number check ok");
 
 db.close();
 console.log("agent check ok");
