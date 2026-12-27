@@ -3,6 +3,7 @@ import {
   addCreditEntry,
   adjustStock,
   catalogTotal,
+  cleanItemName,
   clearStock,
   convertQty,
   correctLastEntry,
@@ -11,20 +12,26 @@ import {
   findItemStock,
   getCustomerLedger,
   getDailySummary,
+  getRecentEntries,
   getStock,
   getStockFor,
   getUdhaar,
   getUdhaarFor,
+  istDayKey,
   lastEntryContext,
   matchCustomers,
+  previewLastEntryVoid,
   recordPayment,
   recordStockIn,
   setItemPrice,
   stockInPriceChange,
   stripCustomerHonorifics,
   suggestCatalogItem,
+  voidLastEntry,
   type CorrectEntryInput,
+  type EntryItemRow,
   type ItemInput,
+  type LedgerEntryDetail,
 } from "./db.ts";
 import { classifyIntent, isResponseLanguage, resolveResponseLanguage, synthesize } from "./voice.ts";
 
@@ -34,12 +41,14 @@ const STT_MODEL = "saaras:v4";
 export const FALLBACK_CONFIRMATION =
   "I could not do that. I can record a sale or payment, update stock, or check udhaar and stock. Please say it again.";
 
-const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call exactly one tool:
-- add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_rupees and paid_rupees are in rupees (at most two decimals); omit both when no price was spoken, the server prices items from the catalog. For a fully paid walk-in cash sale with no customer name, omit customer and set paid_rupees equal to total_rupees. For any udhaar (paid_rupees less than total_rupees), customer is required. When the speaker says cash or paid in full but does not say a price, omit customer, total_rupees and paid_rupees and set paid_in_full true; the server prices the items from the catalog and marks the sale paid in full.
-- record_payment: the customer is repaying pending udhaar; amount_rupees is in rupees.
+const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call one tool per action, in the order the actions were spoken:
+- add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_rupees and paid_rupees are in rupees (at most two decimals); omit both when no price was spoken, the server prices items from the catalog. For a fully paid walk-in cash sale with no customer name, omit customer and set paid_rupees equal to total_rupees. For any udhaar (paid_rupees less than total_rupees), customer is required. When the speaker says cash or paid in full but does not say a price, omit customer, total_rupees and paid_rupees and set paid_in_full true; the server prices the items from the catalog and marks the sale paid in full. For money a customer borrowed / took on udhaar with no items (English "borrowed", Hindi "उधार लिए", Odia "ଉଧାର ନେଲେ"), call add_credit_entry with customer, total_rupees and paid_rupees 0, and omit items.
+- record_payment: the customer is repaying pending udhaar (English "paid", Hindi "रुपये दिए", Odia "ଦେଲେ"); amount_rupees is in rupees. Never use it when the customer borrowed money.
+- void_last_entry: delete / void the most recent entry for a named customer or overall; the server keeps the row as history and asks for confirmation. Use it when the speaker asks to delete or void an entry, not when fixing its values.
 - correct_last_entry: the shopkeeper is fixing the last entry (for example "150 not 180", wrong items, or wrong payment). new_items changes only the named items and keeps the rest of the bill; use remove_items for item names to remove, and new_total_rupees only when a new total was spoken. Pass only the fields that changed.
 - get_udhaar: how much udhaar is pending, for a named customer or the whole khata.
-- get_customer_ledger: one customer's recent khata entries and pending balance.
+- get_customer_ledger: one customer's recent khata entries (last 3, with items, amounts and day) and pending balance.
+- get_recent_entries: recent sales entries across customers, optionally filtered by customer, item, or today only.
 - get_stock: stock for a named item or all items.
 - record_stock_in: stock arriving or a new product being added; item, qty, unit, and unit_price_rupees if a price was spoken. unit_price_rupees is the price per price_unit in rupees; pass price_unit when the price is quoted per a different unit (for example 1 quintal at ₹55 per kg -> qty 1, unit quintal, price_unit kg). If price_unit is omitted, mass prices are per kg, volume prices per litre, and count prices per the spoken unit (for example 1 dozen at ₹72 -> qty 1, unit dozen, unit_price_rupees 72).
 - adjust_stock: a manual stock correction with a reason; delta_qty is positive to add stock and negative to reduce it. Never use it for a price-only change.
@@ -48,6 +57,7 @@ const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shop
 - get_daily_summary: today's totals (entries, udhaar, cash received).
 All amount fields are in rupees, not paise, with at most two decimals (for example ₹180 -> 180, ₹22.50 -> 22.50). The server converts rupees to paise.
 - Pass quantity and unit as spoken. The server converts grams to kg, ml to litre, paav (250 g), aadha kilo, dedh kilo, dhai kilo and dozen to the item's unit; do not convert them yourself.
+- Item names never contain a quantity or unit; put the product name only in name and its amount in qty and unit (for example name "Rice", qty 2, unit "kg", never name "Rice 2 kg").
 - Use the exact product name the speaker said; if they say a brand or a different product (for example coconut oil, not just oil), pass the full name, never a shorter catalog word.
 The utterance may be in any language; the server speaks the confirmation, so tool arguments stay in English.
 - When the utterance asks about several customers or items, pass every mentioned name in the customers or items array, not just the first.
@@ -65,14 +75,13 @@ const TOOLS = [
     type: "function",
     function: {
       name: "add_credit_entry",
-      description: "Log a kirana sale for a customer: items, total amount, and cash paid now (the rest goes on udhaar).",
+      description: "Log a kirana sale or borrowed udhaar for a customer: items, total amount, and cash paid now (the rest goes on udhaar). Omit items for borrowed money with no items.",
       parameters: {
         type: "object",
         properties: {
           customer: { type: "string", description: "Customer name as spoken. Omit only for a fully paid walk-in cash sale." },
           items: {
             type: "array",
-            minItems: 1,
             items: {
               type: "object",
               properties: {
@@ -87,7 +96,6 @@ const TOOLS = [
           paid_rupees: { type: "number", description: "Cash paid now in rupees, e.g. ₹50 -> 50; 0 if fully on credit. Omit if the price was not spoken." },
           paid_in_full: { type: "boolean", description: "True when the speaker says cash or paid in full without a spoken price; the server computes the total from the catalog and marks it fully paid." },
         },
-        required: ["items"],
       },
     },
   },
@@ -174,6 +182,34 @@ const TOOLS = [
           },
         },
         anyOf: [{ required: ["customer"] }, { required: ["customers"] }],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_recent_entries",
+      description: "Check recent sales entries across customers, optionally filtered by customer, item, or today.",
+      parameters: {
+        type: "object",
+        properties: {
+          customer: { type: "string", description: "Only entries for this customer" },
+          item: { type: "string", description: "Only entries containing this item" },
+          today: { type: "boolean", description: "True for today's entries only" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "void_last_entry",
+      description: "Delete / void the most recent entry for a customer or overall. Keeps the row as history and restores stock; the server asks for confirmation.",
+      parameters: {
+        type: "object",
+        properties: {
+          customer: { type: "string", description: "Customer whose last entry is voided, if named" },
+        },
       },
     },
   },
@@ -305,6 +341,7 @@ export interface VoiceResult {
   intent: string | null;
   tool: ToolMeta | null;
   confirmation: string;
+  spoken_text: string;
   audio_base64: string;
   audio_failed?: boolean;
   duplicate?: boolean;
@@ -321,7 +358,15 @@ interface PendingToolCall {
 }
 
 interface PendingConfirmation {
-  kind: "new_customer" | "clear_stock" | "price_change" | "customer_choice" | "paid_amount";
+  kind:
+    | "new_customer"
+    | "clear_stock"
+    | "price_change"
+    | "customer_choice"
+    | "paid_amount"
+    | "void_entry"
+    | "item_suggestion"
+    | "direction_confirm";
   name: string;
   rawArgs: string;
   createdAt: number;
@@ -436,6 +481,7 @@ const WRITE_TOOLS: Record<string, true> = {
   add_credit_entry: true,
   record_payment: true,
   correct_last_entry: true,
+  void_last_entry: true,
   record_stock_in: true,
   adjust_stock: true,
   set_item_price: true,
@@ -590,6 +636,37 @@ function rupees(paise: number): string {
   return `₹${sign}${whole}${cents === 0 ? "" : "." + String(cents).padStart(2, "0")}`;
 }
 
+function balancePhrase(paise: number): string {
+  if (paise < 0) return `${rupees(-paise)} advance`;
+  if (paise === 0) return "no pending balance";
+  return `${rupees(paise)} pending`;
+}
+
+function qtyLabel(qty: number): string {
+  return Number.isInteger(qty) ? String(qty) : String(Math.round(qty * 1000) / 1000);
+}
+
+function itemsText(items: readonly (EntryItemRow | ItemInput)[]): string {
+  return items.map((item) => `${item.name} ${qtyLabel(item.qty)} ${item.unit}`).join(", ");
+}
+
+function entryDateLabel(date: string, nowMs = Date.now()): string {
+  const parsed = Date.parse(/T/.test(date) ? date : `${date.replace(" ", "T")}Z`);
+  if (!Number.isFinite(parsed)) return date.slice(0, 10);
+  const day = istDayKey(parsed);
+  if (day === istDayKey(nowMs)) return "today";
+  if (day === istDayKey(nowMs - 86_400_000)) return "yesterday";
+  return day;
+}
+
+function ledgerEntryText(entry: Pick<LedgerEntryDetail, "kind" | "amountPaise" | "date" | "items">): string {
+  const when = entryDateLabel(entry.date);
+  if (entry.kind === "payment") return `payment ${rupees(entry.amountPaise)} (${when})`;
+  const items = itemsText(entry.items);
+  if (entry.kind === "cash_sale") return `${items === "" ? "cash sale" : items} ${rupees(entry.amountPaise)} cash (${when})`;
+  return `${items === "" ? "udhaar" : items} ${rupees(entry.amountPaise)} (${when})`;
+}
+
 function asString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim() === "") throw new Error(`bad ${field}`);
   return value.trim();
@@ -639,7 +716,7 @@ function asItems(value: unknown): ItemInput[] {
     const qty = typeof row.qty === "number" ? row.qty : Number(row.qty);
     if (!Number.isFinite(qty) || qty <= 0) throw new Error("bad item qty");
     const unit = typeof row.unit === "string" && row.unit.trim() !== "" ? row.unit.trim() : "unit";
-    return { name: asString(row.name, "item name"), qty, unit };
+    return { name: cleanItemName(asString(row.name, "item name")), qty, unit };
   });
 }
 
@@ -725,6 +802,7 @@ function mapToolError(db: DatabaseSync, message: string): string | null {
   if (message === "price_missing") return "I did not hear the price. Please say it again with the amount.";
   if (message === "customer_required") return "For udhaar I need the customer's name. For a fully paid walk-in cash sale, say that the full amount was paid in cash.";
   if (message === "no_entry") return "There is no entry to correct.";
+  if (message === "no_change") return "Nothing changed. That entry already matches what you said.";
   if (message === "bad_customer") return "I did not catch the customer name. Please say it again with the customer's name.";
   if (message === "no_stock_change") return "No stock change. To change a price, say the new price.";
   if (message === "zero_payment") return "The payment amount must be more than zero.";
@@ -774,7 +852,7 @@ function ambiguousCustomerReply(db: DatabaseSync, names: string[]): string | nul
 function runAddCreditEntry(db: DatabaseSync, args: Record<string, unknown>, transcript: string): string {
   const customer = asOptionalCustomer(args.customer);
   if (customer !== undefined && !isValidCustomerName(db, customer)) throw new Error("bad_customer");
-  const items = asItems(args.items);
+  const items = asOptionalItems(args.items) ?? [];
   // Check products and units before price so an unknown product gets its
   // "Did you mean ...?" hint even when no price was spoken.
   for (const item of items) {
@@ -805,7 +883,7 @@ function runAddCreditEntry(db: DatabaseSync, args: Record<string, unknown>, tran
   });
   if (result.totalPaise - result.paidPaise > 0) {
     const cash = result.paidPaise > 0 ? ` (${rupees(result.paidPaise)} cash paid)` : "";
-    return `${result.customer}'s khata: ${rupees(result.totalPaise)} added${cash}. Total pending ${rupees(result.balancePaise)}.`;
+    return `${result.customer}'s khata: ${rupees(result.totalPaise)} added${cash}. ${result.customer} has ${balancePhrase(result.balancePaise)}.`;
   }
   if (result.customer === "") return `${rupees(result.totalPaise)} cash received. No udhaar.`;
   return `${rupees(result.totalPaise)} cash received from ${result.customer}. No udhaar.`;
@@ -816,7 +894,10 @@ function runRecordPayment(db: DatabaseSync, args: Record<string, unknown>, trans
   if (!isValidCustomerName(db, customer)) throw new Error("bad_customer");
   const amountPaise = asRupees(args.amount_rupees, "amount_rupees");
   const result = recordPayment(db, customer, amountPaise, transcript, wantsNewCustomer(transcript));
-  if (result.balancePaise <= 0) return `${result.customer} paid ${rupees(result.amountPaise)}. No pending balance.`;
+  if (result.balancePaise < 0) {
+    return `${result.customer} paid ${rupees(result.amountPaise)}. ${result.customer} has ${balancePhrase(result.balancePaise)}.`;
+  }
+  if (result.balancePaise === 0) return `${result.customer} paid ${rupees(result.amountPaise)}. No pending balance.`;
   return `${result.customer} paid ${rupees(result.amountPaise)}. Total pending ${rupees(result.balancePaise)}.`;
 }
 
@@ -839,11 +920,26 @@ function runCorrectLastEntry(db: DatabaseSync, args: Record<string, unknown>, tr
   };
   const result = correctLastEntry(db, input);
   if (result.kind === "payment") {
-    return `${result.customer}'s payment corrected to ${rupees(result.totalPaise)}. Total pending ${rupees(result.balancePaise)}.`;
+    return `${result.customer}'s payment corrected to ${rupees(result.totalPaise)}. ${result.customer} has ${balancePhrase(result.balancePaise)}.`;
   }
   const cash = result.paidPaise > 0 ? `, ${rupees(result.paidPaise)} cash` : "";
   const who = result.customer === "" ? "Cash sale" : `${result.customer}'s entry`;
-  return `${who} corrected: ${rupees(result.totalPaise)} added${cash}. Total pending ${rupees(result.balancePaise)}.`;
+  const balance = result.customer === "" ? "" : ` ${result.customer} has ${balancePhrase(result.balancePaise)}.`;
+  return `${who} corrected: ${rupees(result.totalPaise)} added${cash}.${balance}`;
+}
+
+function runVoidLastEntry(db: DatabaseSync, args: Record<string, unknown>, transcript: string): string {
+  const customer = asOptionalCustomer(args.customer);
+  if (customer !== undefined && !isValidCustomerName(db, customer)) throw new Error("bad_customer");
+  const result = voidLastEntry(db, customer, transcript);
+  const items = itemsText(result.items);
+  const detail =
+    result.kind === "payment"
+      ? `payment ${rupees(result.amountPaise)}`
+      : `${items === "" ? "entry" : items} ${rupees(result.amountPaise)}`;
+  const who = result.customer === "" ? "Cash sale" : `${result.customer}'s`;
+  const balance = result.customer === "" ? "" : ` ${result.customer} has ${balancePhrase(result.balancePaise)}.`;
+  return `${who} last entry voided: ${detail}.${balance}`;
 }
 
 function runGetUdhaar(db: DatabaseSync, args: Record<string, unknown>): string {
@@ -870,10 +966,10 @@ function runGetUdhaar(db: DatabaseSync, args: Record<string, unknown>): string {
     const row = result.rows[0];
     const name = row?.name ?? names[0]!;
     if (row === undefined || !row.found) return `No customer named ${name} in the khata.`;
-    return `${name} has ${rupees(row.balancePaise)} pending.`;
+    return `${name} has ${balancePhrase(row.balancePaise)}.`;
   }
   const parts = result.rows.map((row) =>
-    row.found ? `${row.name} ${rupees(row.balancePaise)}` : `${row.name} has no khata yet`,
+    row.found ? `${row.name} ${balancePhrase(row.balancePaise)}` : `${row.name} has no khata yet`,
   );
   return `${parts.join("; ")}. Total ${rupees(result.totalPaise)} pending.`;
 }
@@ -890,22 +986,36 @@ function runGetCustomerLedger(db: DatabaseSync, args: Record<string, unknown>): 
   if (names.length === 0) return FALLBACK_CONFIRMATION;
   if (names.length === 1) {
     const result = getCustomerLedger(db, names[0]!);
-    const base = `${result.name} has ${rupees(result.balancePaise)} pending.`;
-    const first = result.entries[0];
-    if (first === undefined) return base;
+    const base = `${result.name} has ${balancePhrase(result.balancePaise)}.`;
+    if (result.entries.length === 0) return base;
     const count = result.entries.length === 1 ? "1 recent entry" : `${result.entries.length} recent entries`;
-    const status = first.status === "corrected" ? " (corrected)" : "";
-    return `${base} ${count}. Recent: ${first.kind} ${rupees(first.amountPaise)}${status}.`;
+    const lines = result.entries.map((entry) => ledgerEntryText(entry));
+    return `${base} ${count}: ${lines.join(", ")}.`;
   }
   const parts = names.map((name) => {
     const result = getCustomerLedger(db, name);
-    const base = `${result.name} has ${rupees(result.balancePaise)} pending.`;
-    const first = result.entries[0];
-    if (first === undefined) return base;
+    const base = `${result.name} has ${balancePhrase(result.balancePaise)}.`;
+    if (result.entries.length === 0) return base;
     const count = result.entries.length === 1 ? "1 recent entry" : `${result.entries.length} recent entries`;
     return `${base} ${count}.`;
   });
   return parts.join(" ");
+}
+
+function runGetRecentEntries(db: DatabaseSync, args: Record<string, unknown>): string {
+  const customer = asOptionalString(args.customer, "customer");
+  const item = asOptionalString(args.item, "item");
+  const today = args.today === true;
+  const entries = getRecentEntries(db, {
+    ...(customer !== undefined ? { customer } : {}),
+    ...(item !== undefined ? { item } : {}),
+    ...(today ? { today } : {}),
+  });
+  if (entries.length === 0) return "No recent entries found.";
+  const lines = entries
+    .slice(0, 10)
+    .map((entry) => `${entry.customer ?? "Cash sale"}: ${ledgerEntryText(entry)}`);
+  return `Recent entries: ${lines.join("; ")}.`;
 }
 
 function runGetStock(db: DatabaseSync, args: Record<string, unknown>): string {
@@ -1028,10 +1138,14 @@ function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript:
         return { text: runRecordPayment(db, args, transcript), ok: true };
       case "correct_last_entry":
         return { text: runCorrectLastEntry(db, args, transcript), ok: true };
+      case "void_last_entry":
+        return { text: runVoidLastEntry(db, args, transcript), ok: true };
       case "get_udhaar":
         return { text: runGetUdhaar(db, args), ok: true };
       case "get_customer_ledger":
         return { text: runGetCustomerLedger(db, args), ok: true };
+      case "get_recent_entries":
+        return { text: runGetRecentEntries(db, args), ok: true };
       case "get_stock":
         return { text: runGetStock(db, args), ok: true };
       case "record_stock_in":
@@ -1224,9 +1338,9 @@ function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): s
     if (customer === undefined) return null;
     if (!isValidCustomerName(db, customer)) return null;
     if (toolName === "add_credit_entry") {
-      const items = asItems(args.items);
+      const items = asOptionalItems(args.items) ?? [];
       const total = asOptionalRupees(args.total_rupees, "total_rupees") ?? 0;
-      if (total <= 0 && catalogTotal(db, items) === null) return null;
+      if (total <= 0 && (items.length === 0 || catalogTotal(db, items) === null)) return null;
     } else {
       const amount = asRupees(args.amount_rupees, "amount_rupees");
       if (amount <= 0) return null;
@@ -1235,6 +1349,101 @@ function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): s
   } catch {
     return null;
   }
+}
+
+function callItemNames(toolName: string, args: Record<string, unknown>): string[] {
+  const names: string[] = [];
+  const pushName = (value: unknown): void => {
+    if (typeof value === "string" && value.trim() !== "") names.push(value);
+  };
+  const pushRows = (value: unknown): void => {
+    if (!Array.isArray(value)) return;
+    for (const row of value) {
+      if (typeof row === "object" && row !== null) pushName((row as Record<string, unknown>).name);
+    }
+  };
+  if (toolName === "add_credit_entry") pushRows(args.items);
+  if (toolName === "correct_last_entry") {
+    pushRows(args.new_items);
+    if (Array.isArray(args.remove_items)) for (const name of args.remove_items) pushName(name);
+  }
+  if (
+    toolName === "record_stock_in" ||
+    toolName === "adjust_stock" ||
+    toolName === "set_item_price" ||
+    toolName === "get_recent_entries"
+  ) {
+    pushName(args.item);
+  }
+  if (toolName === "get_stock") {
+    pushName(args.item);
+    if (Array.isArray(args.items)) for (const name of args.items) pushName(name);
+  }
+  return names;
+}
+
+function itemSuggestionForCall(
+  db: DatabaseSync,
+  toolName: string,
+  rawArgs: string,
+): { original: string; suggestion: string } | null {
+  let args: Record<string, unknown>;
+  try {
+    args = parseArgs(rawArgs);
+  } catch {
+    return null;
+  }
+  for (const name of callItemNames(toolName, args)) {
+    if (findItemStock(db, name) !== null) continue;
+    const suggestion = suggestCatalogItem(db, name);
+    if (suggestion !== null) return { original: name, suggestion };
+  }
+  return null;
+}
+
+function withSuggestedItem(toolName: string, rawArgs: string, original: string, suggestion: string): string {
+  let args: Record<string, unknown>;
+  try {
+    args = parseArgs(rawArgs);
+  } catch {
+    return rawArgs;
+  }
+  const originalKey = cleanItemName(original).toLowerCase();
+  const replaceName = (value: unknown): unknown =>
+    typeof value === "string" && cleanItemName(value).toLowerCase() === originalKey ? suggestion : value;
+  const replaceRows = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    return value.map((row) => {
+      if (typeof row !== "object" || row === null) return row;
+      const record = row as Record<string, unknown>;
+      return { ...record, name: replaceName(record.name) };
+    });
+  };
+  if (toolName === "add_credit_entry") args.items = replaceRows(args.items);
+  if (toolName === "correct_last_entry") {
+    args.new_items = replaceRows(args.new_items);
+    if (Array.isArray(args.remove_items)) args.remove_items = args.remove_items.map((name) => replaceName(name));
+  }
+  if (
+    toolName === "record_stock_in" ||
+    toolName === "adjust_stock" ||
+    toolName === "set_item_price" ||
+    toolName === "get_recent_entries"
+  ) {
+    args.item = replaceName(args.item);
+  }
+  if (toolName === "get_stock") {
+    args.item = replaceName(args.item);
+    if (Array.isArray(args.items)) args.items = args.items.map((name) => replaceName(name));
+  }
+  return JSON.stringify(args);
+}
+
+const BORROW_TRANSCRIPT_RE =
+  /\bborrow(?:ed|ing|s)?\b|\budh+a*r\w*\s+(?:le|li|liya|liye|liyaa|lena|lene)\b|\bkar[zj]\w*\s+(?:le|li|liya|liye|liyaa|lena|lene)\b|उधार\s*(?:लिए|लिया|लिये|ली|लेना)|कर्ज़?\s*(?:लिए|लिया|लिये|ली)|ऋण\s*(?:लिए|लिया|लिये|ली)|ଉଧାର\s*(?:ନେଲେ|ନେଲା|ନେଇଲେ|ନେବେ)|ଋଣ\s*(?:ନେଲେ|ନେଲା)/iu;
+
+function isBorrowTranscript(transcript: string): boolean {
+  return BORROW_TRANSCRIPT_RE.test(transcript);
 }
 
 function executeTool(db: DatabaseSync, name: string, rawArgs: string, transcript: string): WriteOutcome {
@@ -1416,7 +1625,48 @@ async function processUtterance(
           parts.push(`This will set all ${stockCount} items in stock to 0. Say yes to clear or no to cancel.`);
           return;
         }
+      } else if (call.name === "void_last_entry") {
+        let voidCustomer: string | undefined;
+        try {
+          voidCustomer = asOptionalCustomer(parseArgs(call.arguments).customer);
+        } catch {
+          voidCustomer = undefined;
+        }
+        const preview = previewLastEntryVoid(db, voidCustomer);
+        if (preview === null) {
+          parts.push("There is no entry to void.");
+        } else {
+          session.pending = {
+            kind: "void_entry",
+            name: call.name,
+            rawArgs: call.arguments,
+            createdAt: Date.now(),
+            ...(remaining.length > 0 ? { remaining } : {}),
+          };
+          pushSavedNote();
+          const items = itemsText(preview.items);
+          const detail =
+            preview.kind === "payment"
+              ? `payment ${rupees(preview.amountPaise)}`
+              : `${items === "" ? "entry" : items} ${rupees(preview.amountPaise)}`;
+          const who = preview.customer === "" ? "Cash sale" : `${preview.customer}'s`;
+          parts.push(`${who} last entry: ${detail}. Say yes to void it or no to cancel.`);
+          return;
+        }
       } else if (call.name === "record_stock_in") {
+        const suggestion = itemSuggestionForCall(db, call.name, call.arguments);
+        if (suggestion !== null) {
+          session.pending = {
+            kind: "item_suggestion",
+            name: call.name,
+            rawArgs: withSuggestedItem(call.name, call.arguments, suggestion.original, suggestion.suggestion),
+            createdAt: Date.now(),
+            ...(remaining.length > 0 ? { remaining } : {}),
+          };
+          pushSavedNote();
+          parts.push(`Did you mean ${suggestion.suggestion}? Say yes to use ${suggestion.suggestion}, or no to cancel.`);
+          return;
+        }
         const priceQuestion = stockInPricePrompt(db, call.arguments);
         if (priceQuestion !== null) {
           session.pending = {
@@ -1434,6 +1684,61 @@ async function processUtterance(
         allSaved = allSaved && lastWrote;
         if (rememberPending(call.name, call.arguments, remaining)) return;
       } else {
+        const suggestion = itemSuggestionForCall(db, call.name, call.arguments);
+        if (suggestion !== null) {
+          session.pending = {
+            kind: "item_suggestion",
+            name: call.name,
+            rawArgs: withSuggestedItem(call.name, call.arguments, suggestion.original, suggestion.suggestion),
+            createdAt: Date.now(),
+            ...(remaining.length > 0 ? { remaining } : {}),
+          };
+          pushSavedNote();
+          parts.push(`Did you mean ${suggestion.suggestion}? Say yes to use ${suggestion.suggestion}, or no to cancel.`);
+          return;
+        }
+        if (call.name === "record_payment" && isBorrowTranscript(transcript)) {
+          let borrow: { customer: string; amountPaise: number; converted: string } | null = null;
+          try {
+            const args = parseArgs(call.arguments);
+            const customer = asString(args.customer, "customer");
+            const amountPaise = asRupees(args.amount_rupees, "amount_rupees");
+            borrow = {
+              customer,
+              amountPaise,
+              converted: JSON.stringify({ customer, total_rupees: args.amount_rupees, paid_rupees: 0 }),
+            };
+          } catch {
+            borrow = null;
+          }
+          if (borrow !== null) {
+            const newCustomer = wantsNewCustomer(transcript)
+              ? null
+              : newCustomerName(db, "add_credit_entry", borrow.converted);
+            if (newCustomer !== null) {
+              session.pending = {
+                kind: "new_customer",
+                name: "add_credit_entry",
+                rawArgs: borrow.converted,
+                createdAt: Date.now(),
+                ...(remaining.length > 0 ? { remaining } : {}),
+              };
+              pushSavedNote();
+              parts.push(`${newCustomer} is a new customer and took ${rupees(borrow.amountPaise)} on udhaar. Say yes to add them, or no to cancel.`);
+              return;
+            }
+            session.pending = {
+              kind: "direction_confirm",
+              name: "add_credit_entry",
+              rawArgs: borrow.converted,
+              createdAt: Date.now(),
+              ...(remaining.length > 0 ? { remaining } : {}),
+            };
+            pushSavedNote();
+            parts.push(`Did you mean ${borrow.customer} borrowed ${rupees(borrow.amountPaise)} on udhaar? Say yes to add it to their khata, or no to cancel.`);
+            return;
+          }
+        }
         const newCustomer = wantsNewCustomer(transcript)
           ? null
           : newCustomerName(db, call.name, call.arguments);
@@ -1597,9 +1902,11 @@ async function processUtterance(
   const ttsStart = performance.now();
   let audioBase64 = "";
   let audioFailed = false;
+  let spokenText = confirmation;
   try {
     const speech = await synthesize(apiKey, confirmation, responseLanguage);
     audioBase64 = speech.audioBase64;
+    spokenText = speech.spokenText;
   } catch (error) {
     console.error("tts_failed", error instanceof Error ? error.message : String(error));
     audioFailed = true;
@@ -1613,6 +1920,7 @@ async function processUtterance(
     intent,
     tool,
     confirmation,
+    spoken_text: spokenText,
     audio_base64: audioBase64,
     ...(audioFailed ? { audio_failed: true } : {}),
     timings: { stt_ms: sttMs, chat_ms: chatMs, db_ms: dbMs, tts_ms: ttsMs },

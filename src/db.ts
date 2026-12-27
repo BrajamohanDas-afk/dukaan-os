@@ -449,17 +449,29 @@ export interface CorrectEntryResult {
   balancePaise: number;
 }
 
+export interface LedgerEntryDetail {
+  id: number;
+  customer: string | null;
+  kind: string;
+  amountPaise: number;
+  paidPaise: number;
+  status: string;
+  date: string;
+  items: EntryItemRow[];
+}
+
 export interface CustomerLedgerResult {
   name: string;
   balancePaise: number;
-  entries: {
-    id: number;
-    kind: string;
-    amountPaise: number;
-    paidPaise: number;
-    status: string;
-    date: string;
-  }[];
+  entries: (Omit<LedgerEntryDetail, "customer"> & { customer?: string | null })[];
+}
+
+export interface RecentEntriesOptions {
+  customer?: string;
+  item?: string;
+  today?: boolean;
+  limit?: number;
+  nowMs?: number;
 }
 
 export interface DailySummary {
@@ -857,12 +869,74 @@ function findOrCreateCustomer(db: DatabaseSync, name: string, forceNew = false):
   return { id: Number(info.lastInsertRowid), name: clean };
 }
 
-function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
-  const n = normName(name);
-  if (n === "") return undefined;
-  const all = db.prepare("SELECT * FROM items").all() as unknown as ItemRow[];
-  const alias = ITEM_ALIASES[n];
-  const candidates: string[] = [normName(alias ?? name), n];
+const ITEM_NOISE_WORDS = new Set<string>([
+  ...Object.keys(UNIT_SPECS),
+  "packet", "packets", "pack", "packs", "pkt", "pkts", "pouch", "pouches",
+  "ka", "ki", "ke", "ko", "of", "the",
+  "पैकेट", "पैकेट्स", "पैक", "पाउच", "पुड़िया", "थैली",
+  "का", "की", "के", "को",
+]);
+
+function isItemNoiseToken(token: string): boolean {
+  const normalized = token.toLowerCase();
+  if (ITEM_NOISE_WORDS.has(normalized)) return true;
+  return /^[\p{Nd}]+(?:\.\d+)?(?:\p{L}+)?$/u.test(token);
+}
+
+export function cleanItemName(name: string): string {
+  const tokens = name.trim().split(/\s+/).filter((token) => token !== "");
+  const kept = tokens
+    .map((token) => token.replace(/^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$/gu, ""))
+    .filter((token) => token !== "" && !isItemNoiseToken(token));
+  return kept.length > 0 ? kept.join(" ") : name.trim();
+}
+
+function itemMatchKey(name: string): string {
+  const cleaned = cleanItemName(name);
+  const key = customerKey(cleaned) || normName(cleaned).replace(/[^\p{L}\p{N}]/gu, "");
+  return key.replace(/(.)\1+/g, "$1");
+}
+
+function itemConsonants(key: string): string {
+  return key
+    .replace(/[aeiou]/g, "")
+    .replace(/(.)\1+/g, "$1");
+}
+
+function itemKeysClose(a: string, b: string): boolean {
+  if (a === b) return true;
+  const ca = itemConsonants(a);
+  const cb = itemConsonants(b);
+  if (ca.length >= 2 && ca === cb) return true;
+  if (a.length < 3 || b.length < 3 || a[0] !== b[0]) return false;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    edits += 1;
+    if (edits > 1) return false;
+    if (a.length > b.length) i += 1;
+    else if (b.length > a.length) j += 1;
+    else {
+      i += 1;
+      j += 1;
+    }
+  }
+  if (i < a.length || j < b.length) edits += 1;
+  return edits <= 1;
+}
+
+function findExactItem(all: ItemRow[], query: string): ItemRow | undefined {
+  const normalized = normName(query);
+  if (normalized === "") return undefined;
+  const alias = ITEM_ALIASES[normalized];
+  const candidates: string[] = [normName(alias ?? query), normalized];
   if (alias !== undefined) {
     for (const [key, value] of Object.entries(ITEM_ALIASES)) {
       if (value === alias && !candidates.includes(normName(key))) candidates.push(normName(key));
@@ -875,6 +949,24 @@ function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
   return undefined;
 }
 
+function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
+  const n = normName(name);
+  if (n === "") return undefined;
+  const all = db.prepare("SELECT * FROM items").all() as unknown as ItemRow[];
+  const rawExact = findExactItem(all, name);
+  if (rawExact !== undefined) return rawExact;
+  const cleaned = cleanItemName(name);
+  if (normName(cleaned) !== n) {
+    const cleanedExact = findExactItem(all, cleaned);
+    if (cleanedExact !== undefined) return cleanedExact;
+  }
+  const inputKey = itemMatchKey(name);
+  if (inputKey === "") return undefined;
+  const fuzzy = all.filter((row) => itemKeysClose(inputKey, itemMatchKey(row.name)));
+  if (fuzzy.length === 1) return fuzzy[0];
+  return undefined;
+}
+
 function itemQty(row: ItemRow, qty: number, unit: string): number {
   const converted = convertQty(qty, unit, row.unit);
   if (converted === null) throw new Error(`unit_mismatch:${row.name}:${row.unit}:${unit}`);
@@ -882,17 +974,31 @@ function itemQty(row: ItemRow, qty: number, unit: string): number {
 }
 
 export function suggestCatalogItem(db: DatabaseSync, name: string): string | null {
-  const all = db.prepare("SELECT name, name_norm FROM items").all() as unknown as { name: string; name_norm: string }[];
-  for (const token of normName(name).split(/\s+/)) {
-    if (token.length < 3) continue;
-    const alias = ITEM_ALIASES[token];
-    const candidates = alias !== undefined ? [normName(alias), token] : [token];
-    for (const candidate of candidates) {
-      const exact = all.find((row) => row.name_norm === candidate);
-      if (exact) return exact.name;
-    }
+  const all = db.prepare("SELECT * FROM items").all() as unknown as ItemRow[];
+  const tokens = normName(cleanItemName(name)).split(/\s+/).filter((token) => token !== "");
+  for (const token of tokens) {
+    if (token.length < 2) continue;
+    const exact = findExactItem(all, token);
+    if (exact !== undefined) return exact.name;
+    const tokenKey = itemMatchKey(token);
+    if (tokenKey === "") continue;
+    const fuzzy = all.filter((row) => itemKeysClose(tokenKey, itemMatchKey(row.name)));
+    if (fuzzy.length === 1) return fuzzy[0]!.name;
   }
   return null;
+}
+
+export type ItemLookup =
+  | { kind: "match"; name: string }
+  | { kind: "suggestion"; name: string }
+  | { kind: "none" };
+
+export function lookupItem(db: DatabaseSync, name: string): ItemLookup {
+  const row = findItem(db, name);
+  if (row !== undefined) return { kind: "match", name: row.name };
+  const suggested = suggestCatalogItem(db, name);
+  if (suggested !== null) return { kind: "suggestion", name: suggested };
+  return { kind: "none" };
 }
 
 
@@ -1088,7 +1194,7 @@ function resolveStockIn(db: DatabaseSync, input: StockInInput): ResolvedStockIn 
       pricePaise: price,
     };
   }
-  const clean = input.item.trim();
+  const clean = cleanItemName(input.item);
   const unit = storageUnitFor(input.unit);
   const qty = convertQty(input.qty, input.unit, unit);
   if (qty === null) throw new Error(`unit_mismatch:${clean}:${unit}:${input.unit}`);
@@ -1205,6 +1311,86 @@ interface EntryRow {
   reverses_entry_id: number | null;
 }
 
+export interface VoidEntryPreview {
+  entryId: number;
+  customer: string;
+  kind: string;
+  amountPaise: number;
+  paidPaise: number;
+  items: EntryItemRow[];
+}
+
+export interface VoidEntryResult extends VoidEntryPreview {
+  balancePaise: number;
+}
+
+function findLastActiveEntry(db: DatabaseSync, customer?: string): { entry: EntryRow; customerName: string; items: EntryItemRow[] } | null {
+  let entry: EntryRow | undefined;
+  if (customer !== undefined) {
+    const matched = findCustomer(db, customer);
+    if (!matched) return null;
+    entry = db
+      .prepare("SELECT * FROM entries WHERE status = 'active' AND customer_id = ? ORDER BY id DESC LIMIT 1")
+      .get(matched.id) as EntryRow | undefined;
+  } else {
+    entry = db.prepare("SELECT * FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1").get() as EntryRow | undefined;
+  }
+  if (entry === undefined) return null;
+  const customerRow =
+    entry.customer_id === null
+      ? undefined
+      : (db.prepare("SELECT id, name FROM customers WHERE id = ?").get(entry.customer_id) as CustomerRow | undefined);
+  return { entry, customerName: customerRow?.name ?? "", items: entryItems(db, entry.id) };
+}
+
+export function previewLastEntryVoid(db: DatabaseSync, customer?: string): VoidEntryPreview | null {
+  const found = findLastActiveEntry(db, customer);
+  if (found === null) return null;
+  return {
+    entryId: found.entry.id,
+    customer: found.customerName,
+    kind: found.entry.kind,
+    amountPaise: found.entry.amount_paise,
+    paidPaise: found.entry.paid_paise,
+    items: found.items,
+  };
+}
+
+export function voidLastEntry(db: DatabaseSync, customer: string | undefined, rawUtterance: string): VoidEntryResult {
+  db.exec("BEGIN");
+  try {
+    const found = findLastActiveEntry(db, customer);
+    if (found === null) throw new Error("no_entry");
+    const { entry, customerName, items } = found;
+    db.prepare("UPDATE entries SET status = 'corrected' WHERE id = ?").run(entry.id);
+    const stockRows = db
+      .prepare("SELECT item_id AS item_id, qty AS qty FROM entry_items WHERE entry_id = ?")
+      .all(entry.id) as unknown as { item_id: number; qty: number }[];
+    for (const item of stockRows) {
+      db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty + ?, 6) WHERE id = ?").run(item.qty, item.item_id);
+      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(
+        item.item_id,
+        item.qty,
+        "void: " + rawUtterance,
+      );
+    }
+    const balancePaise = entry.customer_id === null ? 0 : customerBalance(db, entry.customer_id);
+    db.exec("COMMIT");
+    return {
+      entryId: entry.id,
+      customer: customerName,
+      kind: entry.kind,
+      amountPaise: entry.amount_paise,
+      paidPaise: entry.paid_paise,
+      items,
+      balancePaise,
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): CorrectEntryResult {
   let original: EntryRow | undefined;
   if (input.customer !== undefined) {
@@ -1238,6 +1424,7 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
     if (original.kind === "payment") {
       const amount = input.newAmountPaise ?? input.newPaidPaise ?? input.newTotalPaise ?? original.amount_paise;
       if (!Number.isInteger(amount) || amount <= 0) throw new Error("bad_args");
+      if (amount === original.amount_paise) throw new Error("no_change");
       const info = db
         .prepare(
           "INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance, reverses_entry_id) VALUES (?, 'payment', ?, 0, ?, ?)",
@@ -1328,6 +1515,11 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
         throw new Error(paid > total ? `paid_exceeds_total:${paid}:${total}` : "bad_args");
       }
       const kind = total - paid > 0 ? "credit" : "cash_sale";
+      const itemsUnchanged =
+        effective.size === oldQty.size && [...oldQty].every(([itemId, qty]) => effective.get(itemId)?.qty === qty);
+      if (total === original.amount_paise && paid === original.paid_paise && kind === original.kind && itemsUnchanged) {
+        throw new Error("no_change");
+      }
       const info = db
         .prepare(
           "INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance, reverses_entry_id) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1386,6 +1578,18 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
   }
 }
 
+function entryItems(db: DatabaseSync, entryId: number): EntryItemRow[] {
+  return db
+    .prepare(
+      `SELECT i.name AS name, ei.qty AS qty, ei.unit AS unit
+         FROM entry_items ei
+         JOIN items i ON i.id = ei.item_id
+        WHERE ei.entry_id = ?
+        ORDER BY ei.id ASC`,
+    )
+    .all(entryId) as unknown as EntryItemRow[];
+}
+
 export function getCustomerLedger(db: DatabaseSync, customer: string): CustomerLedgerResult {
   const found = findCustomerByName(db, customer);
   if (!found) return { name: customer, balancePaise: 0, entries: [] };
@@ -1393,9 +1597,9 @@ export function getCustomerLedger(db: DatabaseSync, customer: string): CustomerL
     .prepare(
       `SELECT id, kind, amount_paise, paid_paise, status, created_at
          FROM entries
-        WHERE customer_id = ?
+        WHERE customer_id = ? AND status = 'active'
         ORDER BY id DESC
-        LIMIT 5`,
+        LIMIT 3`,
     )
     .all(found.id) as unknown as {
     id: number;
@@ -1415,8 +1619,69 @@ export function getCustomerLedger(db: DatabaseSync, customer: string): CustomerL
       paidPaise: row.paid_paise,
       status: row.status,
       date: row.created_at,
+      items: entryItems(db, row.id),
     })),
   };
+}
+
+export function getRecentEntries(db: DatabaseSync, options: RecentEntriesOptions = {}): LedgerEntryDetail[] {
+  let customerId: number | null = null;
+  if (options.customer !== undefined) {
+    const customer = findCustomer(db, options.customer);
+    if (!customer) return [];
+    customerId = customer.id;
+  }
+  let itemId: number | null = null;
+  if (options.item !== undefined) {
+    const item = findItem(db, options.item);
+    if (!item) return [];
+    itemId = item.id;
+  }
+  const conditions = ["e.status = 'active'", "e.kind IN ('credit', 'cash_sale')"];
+  const params: (string | number)[] = [];
+  if (customerId !== null) {
+    conditions.push("e.customer_id = ?");
+    params.push(customerId);
+  }
+  if (itemId !== null) {
+    conditions.push("EXISTS (SELECT 1 FROM entry_items ei WHERE ei.entry_id = e.id AND ei.item_id = ?)");
+    params.push(itemId);
+  }
+  if (options.today === true) {
+    const range = istDayRange(options.nowMs ?? Date.now());
+    conditions.push("e.created_at >= ? AND e.created_at < ?");
+    params.push(range.start, range.end);
+  }
+  params.push(options.limit ?? 10);
+  const rows = db
+    .prepare(
+      `SELECT e.id AS id, c.name AS customer, e.kind AS kind, e.amount_paise AS amount_paise,
+              e.paid_paise AS paid_paise, e.status AS status, e.created_at AS created_at
+         FROM entries e
+         LEFT JOIN customers c ON c.id = e.customer_id
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY e.id DESC
+        LIMIT ?`,
+    )
+    .all(...params) as unknown as {
+    id: number;
+    customer: string | null;
+    kind: string;
+    amount_paise: number;
+    paid_paise: number;
+    status: string;
+    created_at: string;
+  }[];
+  return rows.map((row) => ({
+    id: row.id,
+    customer: row.customer,
+    kind: row.kind,
+    amountPaise: row.amount_paise,
+    paidPaise: row.paid_paise,
+    status: row.status,
+    date: row.created_at,
+    items: entryItems(db, row.id),
+  }));
 }
 
 export function lastEntryContext(db: DatabaseSync): LastEntryContext | null {

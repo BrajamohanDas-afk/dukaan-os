@@ -259,6 +259,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     timerTotal: byId("timer-total"),
     transcript: byId("transcript"),
     confirm: byId("confirm"),
+    spokenText: byId("spoken-text"),
     duplicate: byId("duplicate-note"),
     audioFailed: byId("audio-failed-note"),
     play: byId("play-confirm"),
@@ -334,6 +335,8 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
       transcriptPlaceholder: els.transcript.classList.contains("is-placeholder"),
       confirm: els.confirm.textContent,
       confirmPlaceholder: els.confirm.classList.contains("is-placeholder"),
+      spokenText: els.spokenText ? els.spokenText.textContent : "",
+      spokenHidden: els.spokenText ? els.spokenText.hidden : true,
       duplicateHidden: els.duplicate.hidden,
       playHidden: els.play.hidden,
       meta: els.meta.textContent,
@@ -347,6 +350,10 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     els.transcript.classList.toggle("is-placeholder", snap.transcriptPlaceholder);
     els.confirm.textContent = snap.confirm;
     els.confirm.classList.toggle("is-placeholder", snap.confirmPlaceholder);
+    if (els.spokenText) {
+      els.spokenText.textContent = snap.spokenText;
+      els.spokenText.hidden = snap.spokenHidden;
+    }
     els.duplicate.hidden = snap.duplicateHidden;
     els.play.hidden = snap.playHidden;
     els.meta.textContent = snap.meta;
@@ -736,6 +743,12 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     setResultText(els.transcript, transcript ? `“${transcript}”` : "No speech recognised.", transcript === "");
     const confirmation = typeof data.confirmation === "string" ? data.confirmation.trim() : "";
     setResultText(els.confirm, confirmation || "No reply from the khata.", confirmation === "");
+    const spoken = typeof data.spoken_text === "string" ? data.spoken_text.trim() : "";
+    if (els.spokenText) {
+      const showSpoken = spoken !== "" && spoken !== confirmation;
+      els.spokenText.textContent = showSpoken ? `Spoken: ${spoken}` : "";
+      els.spokenText.hidden = !showSpoken;
+    }
     els.duplicate.hidden = data.duplicate !== true;
     const toolName = data && data.tool && typeof data.tool.name === "string" ? data.tool.name : "";
     const wrote = ENTRY_WRITE_TOOLS.has(toolName);

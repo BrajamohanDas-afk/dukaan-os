@@ -62,11 +62,13 @@ The chat model only chooses a tool and supplies arguments; every confirmation is
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `add_credit_entry` | optional `customer`, `items[{name, qty, unit}]`, optional `total_rupees`, `paid_rupees`, `paid_in_full` | Sale on khata or walk-in cash sale; deducts stock and writes a stock movement. Amounts are in rupees (max 2 decimals); the server converts to paise |
+| `add_credit_entry` | optional `customer`, `items[{name, qty, unit}]`, optional `total_rupees`, `paid_rupees`, `paid_in_full` | Sale on khata or walk-in cash sale; omit `items` for borrowed money; deducts stock and writes a stock movement. Amounts are in rupees (max 2 decimals); the server converts to paise |
 | `record_payment` | `customer`, `amount_rupees` | Repayment towards a customer's udhaar; zero is refused |
 | `correct_last_entry` | optional `customer`, `new_total_rupees`, `new_paid_rupees`, `new_amount_rupees`, `new_items`, `remove_items` | Append-only correction of the latest active entry; `new_items` merges by item, `remove_items` removes/swaps |
-| `get_udhaar` | optional `customer` or `customers[]` | One customer's balance, or total pending with top balances; first names match saved full names |
-| `get_customer_ledger` | `customer` or `customers[]` | Customer balance and recent entries |
+| `void_last_entry` | optional `customer` | Void the latest active entry after confirmation; keeps the row as history and restores stock |
+| `get_udhaar` | optional `customer` or `customers[]` | One customer's balance, or total pending with top balances; overpaid balances read as advance; first names match saved full names |
+| `get_customer_ledger` | `customer` or `customers[]` | Customer balance and up to 3 active entries with items, amounts and day |
+| `get_recent_entries` | optional `customer`, `item`, `today` | Recent active sales entries, optionally filtered by customer, item or today |
 | `get_stock` | optional `item` or `items[]` | One item's stock and price, or all items |
 | `record_stock_in` | `item`, `qty`, `unit`, optional `price_unit`, `unit_price_rupees` | Add stock; creates a new product in kg/litre/piece; prices >50% change ask yes/no |
 | `adjust_stock` | `item`, `delta_qty`, optional `unit`, `reason` | Adjust stock (negative delta reduces); rejects negative stock and zero deltas |
@@ -95,7 +97,7 @@ npm install
 cp .env.example .env     # set SARVAM_API_KEY, a 6+ character DUKAAN_PIN (required), optional DUKAAN_DAILY_VOICE_LIMIT
 npm run dev              # http://localhost:3000 (landing and /app workspace)
 npm run check            # database + ledger + agent + server assertions
-npm run eval             # 38-case synthetic-voice evaluation
+npm run eval             # 40-case synthetic-voice evaluation
 npm run smoke            # one spoken entry through handleUtterance
 npm run typecheck
 npm run seed:demo        # load demo khata data; clears existing rows in the target DB
@@ -126,7 +128,7 @@ Landing/workspace design process: Impeccable + unslop by @heydamir (CC BY 4.0).
 
 ## Evaluation
 
-Recorded synthetic-voice run (2026-12-26, commit `6b1f738`, before the audit's 5 added cases and rupee tool fields): **tool accuracy 33/33**, **write-field exact match 21/22**, latency **p50 1718 ms, p95 3071 ms**. Full generated report: [`docs/eval-report.md`](docs/eval-report.md). The audit branch has 38 cases and must be rerun with `npm run eval -- --write`; these recorded numbers were not edited by hand.
+Recorded synthetic-voice run (2026-12-26, commit `6b1f738`, before the audit's 5 added cases and rupee tool fields): **tool accuracy 33/33**, **write-field exact match 21/22**, latency **p50 1718 ms, p95 3071 ms**. Full generated report: [`docs/eval-report.md`](docs/eval-report.md). The audit branch has 40 cases and must be rerun with `npm run eval -- --write`; these recorded numbers were not edited by hand.
 
 | # | lang | text | expected tool | got tool | fields ok | ms |
 |---:|---|---|---|---|---|---:|
@@ -166,7 +168,7 @@ Recorded synthetic-voice run (2026-12-26, commit `6b1f738`, before the audit's 5
 
 One write-field failure remains: #23 (Bengali, credit without price) resolves the customer field but returns the new-customer confirmation instead of the ₹45 priced confirmation. See the Failures section in [`docs/eval-report.md`](docs/eval-report.md).
 
-`npm run eval` runs 38 labelled utterances in six languages (Hindi, English, Tamil, Telugu, Bengali, Marathi) through the full voice handler. Each case resets shared conversation state, uses a fresh in-memory SQLite database, renders the input utterance with text-to-speech, and checks the chosen tool, rupee write fields (`customer`, `total_rupees`, `paid_rupees`, `amount_rupees`, correction amounts, resolved `items` and multi-name lists), stock changes, latest entry rows/items, correction balance and specific confirmations, then reports tool accuracy, write-field exact match and p50/p95 latency.
+`npm run eval` runs 40 labelled utterances in six languages (Hindi, English, Tamil, Telugu, Bengali, Marathi) through the full voice handler. Each case resets shared conversation state, uses a fresh in-memory SQLite database, renders the input utterance with text-to-speech, and checks the chosen tool, rupee write fields (`customer`, `total_rupees`, `paid_rupees`, `amount_rupees`, correction amounts, resolved `items` and multi-name lists), stock changes, latest entry rows/items, correction balance and specific confirmations, then reports tool accuracy, write-field exact match and p50/p95 latency.
 
 Audio is synthetic speech from the same text-to-speech helper, not recorded shop audio; see Limits.
 
@@ -225,7 +227,7 @@ public/app.html      /app workspace: voice console, summary band, khata bars, st
 public/styles/       tokens.css, site.css, app.css; public/scripts/ workspace and console JS
 public/fonts/        self-hosted woff2 files and OFL license texts
 scripts/check.ts     database + ledger self-check
-scripts/eval.ts      38-case synthetic-voice evaluation
+scripts/eval.ts      40-case synthetic-voice evaluation
 scripts/check-server.ts  PIN, limits and error checks against a spawned server
 scripts/seed-demo.ts demo khata data for the workspace (clears existing rows)
 scripts/smoke.ts     live end-to-end probe

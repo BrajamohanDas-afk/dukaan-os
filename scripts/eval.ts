@@ -474,9 +474,43 @@ const CASES: EvalCase[] = [
       confirmationContains: "₹55 cash received",
     },
   },
+  {
+    id: 39,
+    lang: "hi-IN",
+    category: "borrow_itemless",
+    text: "रमेश ने 10 रुपये उधार लिए",
+    setup: (db) => ensureCustomer(db, "रमेश"),
+    expect: {
+      tool: "add_credit_entry",
+      customer: "रमेश",
+      totalPaise: 1000,
+      paidPaise: 0,
+      balanceCustomer: "रमेश",
+      balancePaise: 1000,
+      confirmationContains: "₹10",
+    },
+  },
+  {
+    id: 40,
+    lang: "hi-IN",
+    category: "repayment_direction",
+    text: "रमेश ने 10 रुपये दिए",
+    setup: (db) => {
+      ensureCustomer(db, "रमेश");
+      setupCredit(db, "रमेश", 5000);
+    },
+    expect: {
+      tool: "record_payment",
+      customer: "रमेश",
+      amountPaise: 1000,
+      balanceCustomer: "रमेश",
+      balancePaise: 4000,
+      confirmationContains: "₹10",
+    },
+  },
 ];
 
-if (CASES.length !== 38) throw new Error(`expected 38 cases, found ${CASES.length}`);
+if (CASES.length !== 40) throw new Error(`expected 40 cases, found ${CASES.length}`);
 
 interface Check {
   name: string;

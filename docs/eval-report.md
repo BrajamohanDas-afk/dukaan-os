@@ -1,6 +1,6 @@
 # Evaluation report
 
-> Recorded run: 2026-12-26, commit `6b1f738`. `scripts/eval.ts` on `fix/audit` now has 38 cases, checks stock and latest-entry fields, and uses rupee tool arguments; this report was not rerun or edited by hand after that audit.
+> Recorded run: 2026-12-26, commit `6b1f738`. `scripts/eval.ts` on `fix/audit` now has 40 cases, checks stock and latest-entry fields, and uses rupee tool arguments; this report was not rerun or edited by hand after that audit.
 
 Generated: 2026-12-26T14:12:06.620Z
 

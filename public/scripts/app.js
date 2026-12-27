@@ -61,7 +61,7 @@ function formatINR(paise) {
   const whole = Math.trunc(abs / 100);
   const cents = Math.round(abs - whole * 100);
   const formatted = cents === 0 ? inr.format(whole) : inrPaise.format(abs / 100);
-  return `${value < 0 ? "−" : ""}₹${formatted}`;
+  return value < 0 ? `₹${formatted} advance` : `₹${formatted}`;
 }
 
 function formatSignedINR(paise) {

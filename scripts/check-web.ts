@@ -63,3 +63,36 @@ assert.ok(
   "README must describe optional deploy config",
 );
 console.log("Item 9 local data notes ok");
+
+// New task item 6: the translated text the server actually spoke is shown on /app.
+const voiceSource = readFileSync(new URL("../public/scripts/voice-console.js", import.meta.url), "utf8");
+assert.ok(appText.includes('id="spoken-text"'), "public/app.html must have a spoken-text element");
+assert.ok(voiceSource.includes("data.spoken_text"), "voice-console.js must read spoken_text from the reply");
+assert.ok(voiceSource.includes('byId("spoken-text")'), "voice-console.js must wire the spoken-text element");
+console.log("New item 6 web spoken text ok");
+
+// New task item 8: overpaid customer balance is shown as an advance, never a negative pending amount.
+const appSource = readFileSync(new URL("../public/scripts/app.js", import.meta.url), "utf8");
+const formatStart = appSource.indexOf("function formatINR(");
+const formatEnd = appSource.indexOf("function formatSignedINR(");
+assert.ok(formatStart >= 0 && formatEnd > formatStart, "formatINR must exist in public/scripts/app.js");
+const formatFactory = new Function(
+  "toNumber",
+  "inr",
+  "inrPaise",
+  `${appSource.slice(formatStart, formatEnd)}\nreturn formatINR;`,
+) as (
+  toNumber: (value: unknown, fallback?: number) => number,
+  inr: Intl.NumberFormat,
+  inrPaise: Intl.NumberFormat,
+) => (paise: number) => string;
+const formatINR = formatFactory(
+  (value, fallback = 0) => (typeof value === "number" && Number.isFinite(value) ? value : fallback),
+  new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }),
+  new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+);
+assert.equal(formatINR(19000), "₹190");
+assert.equal(formatINR(-19000), "₹190 advance");
+assert.ok(!formatINR(-19000).includes("-₹") && !formatINR(-19000).includes("₹-"));
+assert.ok(appSource.includes("formatINR(balance)"), "renderKhata must format the customer balance with formatINR");
+console.log("New item 8 web advance wording ok");

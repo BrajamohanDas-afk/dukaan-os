@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { addCreditEntry, findCustomerByName, getStock, getUdhaarFor, openDb, recordStockIn, seedIfEmpty } from "../src/db.ts";
+import { addCreditEntry, correctLastEntry, findCustomerByName, getStock, getUdhaarFor, openDb, recordPayment, recordStockIn, seedIfEmpty } from "../src/db.ts";
 import { classifyConfirmation, handleUtterance, isPlausiblePersonName, type VoiceResult } from "../src/agent.ts";
 import { classifyIntent, numbersMatch, resolveResponseLanguage, synthesize } from "../src/voice.ts";
 
@@ -1436,6 +1436,352 @@ console.log("Item 6 honorifics ok");
   item7Db.close();
 }
 console.log("Item 7 server in-flight recording ok");
+
+// New task item 1: history and recent entries
+{
+  const historyDb = openDb(":memory:");
+  seedIfEmpty(historyDb);
+  const sugarEntry = addCreditEntry(historyDb, {
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    totalPaise: 4500,
+    paidPaise: 0,
+    rawUtterance: "sugar",
+  });
+  const riceSale = addCreditEntry(historyDb, {
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    totalPaise: 11000,
+    paidPaise: 0,
+    rawUtterance: "rice sale",
+  });
+  correctLastEntry(historyDb, {
+    customer: "Ramesh",
+    newItems: [{ name: "Rice", qty: 1, unit: "kg" }],
+    rawUtterance: "rice corrected",
+  });
+  const oilEntry = addCreditEntry(historyDb, {
+    customer: "Ramesh",
+    items: [{ name: "Oil", qty: 1, unit: "litre" }],
+    totalPaise: 14000,
+    paidPaise: 0,
+    rawUtterance: "oil",
+  });
+  addCreditEntry(historyDb, { customer: "Sunita", items: [{ name: "Tea", qty: 1, unit: "pack" }], totalPaise: 15000, paidPaise: 0, rawUtterance: "tea" });
+  historyDb.prepare("UPDATE entries SET created_at = ? WHERE id = ?").run("2025-01-15 10:00:00", sugarEntry.entryId);
+  historyDb.prepare("UPDATE entries SET created_at = datetime('now', '-1 day') WHERE id = ?").run(oilEntry.entryId);
+
+  configureMock("Ramesh ka poora hisaab do", "statement", { name: "get_customer_ledger", arguments: JSON.stringify({ customer: "Ramesh" }) });
+  let reply = await handleUtterance(historyDb, "test-key", Buffer.from("fake-audio"), null, "new1-ledger");
+  const ledgerText = reply.confirmation;
+  assert.ok(ledgerText.includes("today"), ledgerText);
+  assert.ok(ledgerText.includes("yesterday"), ledgerText);
+  assert.ok(ledgerText.includes("2025-01-15"), ledgerText);
+  assert.ok(ledgerText.includes("Rice 1 kg"), ledgerText);
+  assert.ok(ledgerText.includes("Oil 1 litre"), ledgerText);
+  assert.ok(ledgerText.includes("Sugar 1 kg"), ledgerText);
+  assert.ok(ledgerText.includes("₹55") && ledgerText.includes("₹140") && ledgerText.includes("₹45"), ledgerText);
+  assert.ok(ledgerText.includes("₹240"), ledgerText);
+  assert.ok(!ledgerText.includes("Rice 2 kg"), ledgerText);
+  assert.ok(!ledgerText.includes("₹110"), ledgerText);
+
+  configureMock("Who took what recently", "statement", { name: "get_recent_entries", arguments: JSON.stringify({}) });
+  reply = await handleUtterance(historyDb, "test-key", Buffer.from("fake-audio"), null, "new1-recent");
+  assert.ok(reply.confirmation.includes("Ramesh") && reply.confirmation.includes("Rice 1 kg"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("Rice 2 kg"), reply.confirmation);
+
+  configureMock("Who took rice recently", "statement", { name: "get_recent_entries", arguments: JSON.stringify({ item: "Rice" }) });
+  reply = await handleUtterance(historyDb, "test-key", Buffer.from("fake-audio"), null, "new1-recent");
+  assert.ok(reply.confirmation.includes("Rice 1 kg"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("Oil 1 litre"), reply.confirmation);
+
+  configureMock("What was taken today", "statement", { name: "get_recent_entries", arguments: JSON.stringify({ today: true }) });
+  reply = await handleUtterance(historyDb, "test-key", Buffer.from("fake-audio"), null, "new1-recent");
+  assert.ok(reply.confirmation.includes("Rice 1 kg"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("Oil 1 litre"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("Sugar 1 kg"), reply.confirmation);
+
+  configureMock("What did Ramesh take", "statement", { name: "get_recent_entries", arguments: JSON.stringify({ customer: "Ramesh" }) });
+  reply = await handleUtterance(historyDb, "test-key", Buffer.from("fake-audio"), null, "new1-recent");
+  assert.ok(reply.confirmation.includes("Ramesh"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("Sunita"), reply.confirmation);
+  historyDb.close();
+}
+console.log("New item 1 history ok");
+
+// New task item 2: item matching, suggestions, stock-in
+{
+  const matchDb = openDb(":memory:");
+  seedIfEmpty(matchDb);
+  addCreditEntry(matchDb, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  const entriesBefore = (matchDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+  configureMock("Coconut Oil 1 litre Ramesh ke khate mein, 300 rupaye", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Coconut Oil", qty: 1, unit: "litre" }],
+      total_rupees: 300,
+      paid_rupees: 0,
+    }),
+  });
+  let reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-sale");
+  assert.ok(reply.confirmation.includes("Did you mean Oil?"), reply.confirmation);
+  assert.equal((matchDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, entriesBefore);
+  assert.equal(getStock(matchDb, "Oil")[0]?.qty, 12);
+  configureMock("haan", "chatter", null);
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-sale");
+  assert.ok(reply.confirmation.includes("Ramesh's khata"), reply.confirmation);
+  assert.equal(getStock(matchDb, "Oil")[0]?.qty, 11);
+  assert.equal(getUdhaarFor(matchDb, ["Ramesh"]).rows[0]?.balancePaise, 30000);
+
+  configureMock("Tea Biscuit 1 kg Ramesh ke khate mein, 100 rupaye", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Tea Biscuit", qty: 1, unit: "kg" }],
+      total_rupees: 100,
+      paid_rupees: 0,
+    }),
+  });
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-no");
+  assert.ok(reply.confirmation.includes("Did you mean Tea?"), reply.confirmation);
+  configureMock("nahi", "chatter", null);
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-no");
+  assert.ok(reply.confirmation.includes("Cancelled."), reply.confirmation);
+  assert.equal(getStock(matchDb, "Tea")[0]?.qty, 10);
+  assert.equal(getStock(matchDb, "Sugar")[0]?.qty, 15);
+
+  // Stock-in asks before creating a similar product.
+  configureMock("Coconut Oil 1 litre stock mein daalo", "stock_in", {
+    name: "record_stock_in",
+    arguments: JSON.stringify({ item: "Coconut Oil", qty: 1, unit: "litre" }),
+  });
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-stock");
+  assert.ok(reply.confirmation.includes("Did you mean Oil?"), reply.confirmation);
+  assert.equal((matchDb.prepare("SELECT COUNT(*) AS n FROM items").get() as unknown as { n: number }).n, 6);
+  configureMock("haan", "chatter", null);
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-stock");
+  assert.ok(reply.confirmation.includes("Oil"), reply.confirmation);
+  assert.equal(getStock(matchDb, "Oil")[0]?.qty, 12);
+
+  configureMock("Coconut Oil kitna bacha hai", "query_stock", {
+    name: "get_stock",
+    arguments: JSON.stringify({ item: "Coconut Oil" }),
+  });
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-query");
+  assert.ok(reply.confirmation.includes("Did you mean Oil?"), reply.confirmation);
+  configureMock("haan", "chatter", null);
+  reply = await handleUtterance(matchDb, "test-key", Buffer.from("fake-audio"), null, "new2-query");
+  assert.ok(reply.confirmation.includes("Oil") && reply.confirmation.includes("12 litre"), reply.confirmation);
+  matchDb.close();
+
+  // Saved in Hindi names and asked in English/Hinglish.
+  const hindiDb = openDb(":memory:");
+  seedIfEmpty(hindiDb);
+  recordStockIn(hindiDb, { item: "मैगी", qty: 10, unit: "pack", unitPricePaise: 1400, rawUtterance: "10 मैगी" });
+  addCreditEntry(hindiDb, { customer: "रमेश", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("Maggi ka packet Ramesh ko udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Maggi ka packet", qty: 1, unit: "packet" }],
+      total_rupees: 14,
+      paid_rupees: 0,
+    }),
+  });
+  reply = await handleUtterance(hindiDb, "test-key", Buffer.from("fake-audio"), null, "new2-hindi");
+  assert.ok(reply.confirmation.includes("रमेश's khata"), reply.confirmation);
+  assert.equal(getStock(hindiDb, "मैगी")[0]?.qty, 9);
+  assert.equal(getUdhaarFor(hindiDb, ["रमेश"]).rows[0]?.balancePaise, 1400);
+  hindiDb.close();
+}
+console.log("New item 2 item matching ok");
+
+// New task item 3: correction with quantity/unit inside item name
+{
+  const corrDb = openDb(":memory:");
+  seedIfEmpty(corrDb);
+  addCreditEntry(corrDb, {
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    totalPaise: 11000,
+    paidPaise: 0,
+    rawUtterance: "seed",
+  });
+  configureMock("Ramesh ka rice 1 kg kar do", "correct", {
+    name: "correct_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "चावल 2 kg", qty: 1, unit: "kg" }] }),
+  });
+  const corrReply = await handleUtterance(corrDb, "test-key", Buffer.from("fake-audio"), null, "new3-correct");
+  assert.ok(corrReply.confirmation.includes("₹55"), corrReply.confirmation);
+  assert.equal(getStock(corrDb, "Rice")[0]?.qty, 24);
+  const promptText = capturedChatBodies.at(-1)?.messages?.[0]?.content ?? "";
+  assert.ok(promptText.includes("never contain a quantity or unit"), "prompt must tell model item names have no quantity/unit");
+  corrDb.close();
+}
+console.log("New item 3 correction names ok");
+
+// New task item 4: void_last_entry and no-op correction
+{
+  const voidDb = openDb(":memory:");
+  seedIfEmpty(voidDb);
+  addCreditEntry(voidDb, {
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    totalPaise: 11000,
+    paidPaise: 0,
+    rawUtterance: "seed",
+  });
+  const beforeEntries = (voidDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+  configureMock("Ramesh ka rice 2 kg karo", "correct", {
+    name: "correct_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "Rice", qty: 2, unit: "kg" }] }),
+  });
+  let reply = await handleUtterance(voidDb, "test-key", Buffer.from("fake-audio"), null, "new4-noop");
+  assert.ok(reply.confirmation.includes("Nothing changed"), reply.confirmation);
+  assert.equal((voidDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, beforeEntries);
+  assert.equal(getStock(voidDb, "Rice")[0]?.qty, 23);
+
+  configureMock("Ramesh ki last entry delete karo", "delete", {
+    name: "void_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh" }),
+  });
+  reply = await handleUtterance(voidDb, "test-key", Buffer.from("fake-audio"), null, "new4-void");
+  assert.ok(reply.confirmation.includes("Rice 2 kg") && reply.confirmation.includes("₹110"), reply.confirmation);
+  assert.ok(reply.confirmation.includes("yes"), reply.confirmation);
+  assert.equal(getStock(voidDb, "Rice")[0]?.qty, 23);
+  assert.equal(getUdhaarFor(voidDb, ["Ramesh"]).rows[0]?.balancePaise, 11000);
+
+  configureMock("nahi", "chatter", null);
+  reply = await handleUtterance(voidDb, "test-key", Buffer.from("fake-audio"), null, "new4-void");
+  assert.ok(reply.confirmation.includes("Cancelled."), reply.confirmation);
+  assert.equal(getStock(voidDb, "Rice")[0]?.qty, 23);
+  assert.equal(getUdhaarFor(voidDb, ["Ramesh"]).rows[0]?.balancePaise, 11000);
+
+  configureMock("Ramesh ki last entry delete karo", "delete", {
+    name: "void_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh" }),
+  });
+  await handleUtterance(voidDb, "test-key", Buffer.from("fake-audio"), null, "new4-void");
+  configureMock("haan", "chatter", null);
+  reply = await handleUtterance(voidDb, "test-key", Buffer.from("fake-audio"), null, "new4-void");
+  assert.ok(reply.confirmation.includes("void"), reply.confirmation);
+  assert.equal((voidDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, beforeEntries);
+  const voidStatus = voidDb.prepare("SELECT status FROM entries ORDER BY id DESC LIMIT 1").get() as unknown as { status: string };
+  assert.notEqual(voidStatus.status, "active");
+  assert.equal(getUdhaarFor(voidDb, ["Ramesh"]).rows[0]?.balancePaise, 0);
+  assert.equal(getStock(voidDb, "Rice")[0]?.qty, 25);
+  voidDb.close();
+}
+console.log("New item 4 void and no-op ok");
+
+// New task item 5: borrowed/payment direction and items-less udhaar
+{
+  const borrowDb = openDb(":memory:");
+  seedIfEmpty(borrowDb);
+  addCreditEntry(borrowDb, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("Ramesh ne 10 rupaye udhaar liya", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({ customer: "Ramesh", total_rupees: 10, paid_rupees: 0 }),
+  });
+  let reply = await handleUtterance(borrowDb, "test-key", Buffer.from("fake-audio"), null, "new5-borrow");
+  assert.ok(reply.confirmation.includes("₹10"), reply.confirmation);
+  assert.equal(getUdhaarFor(borrowDb, ["Ramesh"]).rows[0]?.balancePaise, 1000);
+  assert.equal(getStock(borrowDb, "Flour")[0]?.qty, 20);
+
+  configureMock("Ramesh ne 10 rupaye diye", "payment", {
+    name: "record_payment",
+    arguments: JSON.stringify({ customer: "Ramesh", amount_rupees: 10 }),
+  });
+  reply = await handleUtterance(borrowDb, "test-key", Buffer.from("fake-audio"), null, "new5-pay");
+  assert.ok(reply.confirmation.includes("₹10"), reply.confirmation);
+  assert.equal(getUdhaarFor(borrowDb, ["Ramesh"]).rows[0]?.balancePaise, 0);
+
+  // Model picks payment for borrowed words: ask, do not write yet.
+  addCreditEntry(borrowDb, { customer: "Ramesh", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed2" });
+  configureMock("Ramesh ne 10 rupaye udhaar liye", "payment", {
+    name: "record_payment",
+    arguments: JSON.stringify({ customer: "Ramesh", amount_rupees: 10 }),
+  });
+  reply = await handleUtterance(borrowDb, "test-key", Buffer.from("fake-audio"), null, "new5-wrong");
+  assert.ok(reply.confirmation.toLowerCase().includes("borrow") || reply.confirmation.includes("udhaar"), reply.confirmation);
+  assert.equal(getUdhaarFor(borrowDb, ["Ramesh"]).rows[0]?.balancePaise, 10000);
+  configureMock("haan", "chatter", null);
+  reply = await handleUtterance(borrowDb, "test-key", Buffer.from("fake-audio"), null, "new5-wrong");
+  assert.ok(reply.confirmation.includes("₹10"), reply.confirmation);
+  assert.equal(getUdhaarFor(borrowDb, ["Ramesh"]).rows[0]?.balancePaise, 11000);
+  const latestKind = borrowDb.prepare("SELECT kind FROM entries ORDER BY id DESC LIMIT 1").get() as unknown as { kind: string };
+  assert.equal(latestKind.kind, "credit");
+
+  const promptText = capturedChatBodies.at(-1)?.messages?.[0]?.content ?? "";
+  assert.ok(promptText.includes("उधार लिए") && promptText.includes("ଉଧାର ନେଲେ"), "prompt must have borrow direction in Hindi and Odia");
+  assert.ok(promptText.includes("रुपये दिए") && promptText.includes("ଦେଲେ"), "prompt must have payment direction in Hindi and Odia");
+  assert.ok(promptText.includes("borrowed") && promptText.includes("paid"), "prompt must have both directions in English");
+  borrowDb.close();
+}
+console.log("New item 5 borrow direction ok");
+
+// New task item 6: spoken translated text is returned
+{
+  const spokenDb = openDb(":memory:");
+  seedIfEmpty(spokenDb);
+  addCreditEntry(spokenDb, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("रमेश के खाते में 1 किलो चीनी लिख दो, 45 रुपये", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "रमेश",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  mockTranslateText = "रमेश के खाते में ₹45 जोड़े गए। कुल बकाया ₹45।";
+  let reply = await handleUtterance(spokenDb, "test-key", Buffer.from("fake-audio"), null, "new6-spoken");
+  assert.equal(reply.spoken_text, "रमेश के खाते में ₹45 जोड़े गए। कुल बकाया ₹45।");
+  mockTranslateText = "रमेश के खाते में ₹54 जोड़े गए। कुल बकाया ₹54।";
+  reply = await handleUtterance(spokenDb, "test-key", Buffer.from("fake-audio"), null, "new6-mismatch");
+  assert.equal(reply.spoken_text, reply.confirmation);
+  mockTranslateText = null;
+  spokenDb.close();
+}
+console.log("New item 6 spoken text ok");
+
+// New task item 7: prompt supports one call per action
+{
+  const promptDb = openDb(":memory:");
+  seedIfEmpty(promptDb);
+  configureMock("hello", "chatter", null);
+  await handleUtterance(promptDb, "test-key", Buffer.from("fake-audio"), null, "new7-prompt");
+  const promptText = capturedChatBodies.at(-1)?.messages?.[0]?.content ?? "";
+  assert.ok(!promptText.includes("call exactly one tool"), "prompt must not say call exactly one tool");
+  assert.ok(promptText.includes("one tool per action"), "prompt must say one tool per action");
+  promptDb.close();
+}
+console.log("New item 7 prompt tool order ok");
+
+// New task item 8: overpaid balance wording
+{
+  const overDb = openDb(":memory:");
+  seedIfEmpty(overDb);
+  addCreditEntry(overDb, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "credit" });
+  recordPayment(overDb, "Ramesh", 20000, "overpaid");
+  configureMock("Ramesh ka kitna udhaar baki hai", "query_udhaar", {
+    name: "get_udhaar",
+    arguments: JSON.stringify({ customer: "Ramesh" }),
+  });
+  let reply = await handleUtterance(overDb, "test-key", Buffer.from("fake-audio"), null, "new8-over");
+  assert.ok(reply.confirmation.includes("₹190 advance"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("₹-190") && !reply.confirmation.includes("-₹190"), reply.confirmation);
+  configureMock("Ramesh ne 5 rupaye diye", "payment", {
+    name: "record_payment",
+    arguments: JSON.stringify({ customer: "Ramesh", amount_rupees: 5 }),
+  });
+  reply = await handleUtterance(overDb, "test-key", Buffer.from("fake-audio"), null, "new8-over");
+  assert.ok(reply.confirmation.includes("₹195 advance"), reply.confirmation);
+  assert.ok(!reply.confirmation.includes("₹-195") && !reply.confirmation.includes("-₹195"), reply.confirmation);
+  overDb.close();
+}
+console.log("New item 8 advance wording ok");
 
 db.close();
 console.log("agent check ok");

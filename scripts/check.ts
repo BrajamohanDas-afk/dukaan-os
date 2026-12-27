@@ -233,14 +233,15 @@ assert.equal(newRow.amount_paise, 7000);
 const ledger = getCustomerLedger(corr, "ramesh");
 assert.equal(ledger.name, "Ramesh");
 assert.equal(ledger.balancePaise, 7000);
-assert.equal(ledger.entries.length, 2);
+assert.equal(ledger.entries.length, 1);
 assert.equal(ledger.entries[0]?.id, corrected.newEntryId);
 assert.equal(ledger.entries[0]?.kind, "credit");
 assert.equal(ledger.entries[0]?.amountPaise, 7000);
 assert.equal(ledger.entries[0]?.status, "active");
 assert.equal(typeof ledger.entries[0]?.date, "string");
-assert.equal(ledger.entries[1]?.id, corrSale.entryId);
-assert.equal(ledger.entries[1]?.status, "corrected");
+assert.equal(ledger.entries[0]?.items[0]?.name, "Flour");
+assert.equal(ledger.entries[0]?.items[0]?.qty, 1);
+assert.equal(ledger.entries[0]?.items[0]?.unit, "kg");
 assert.deepEqual(getCustomerLedger(corr, "nobody"), { name: "nobody", balancePaise: 0, entries: [] });
 
 // correcting the last payment entry
@@ -1485,6 +1486,80 @@ assert.equal(findCustomerByName(i6Db, "Anil Verma bhai")?.name, "Anil Verma");
 assert.equal(findCustomerByName(i6Db, "Bhai")?.name, "Bhai");
 assert.equal(matchCustomers(i6Db, "Bhai").kind, "exact");
 i6Db.close();
+
+// Item 2: item matching strips quantity/unit/pack words, crosses scripts and small spelling differences.
+const itemMatchDb = openDb(":memory:");
+seedIfEmpty(itemMatchDb);
+assert.equal(findItemStock(itemMatchDb, "Tea packet")?.name, "Tea");
+assert.equal(findItemStock(itemMatchDb, "चावल 2 kg")?.name, "Rice");
+recordStockIn(itemMatchDb, { item: "मैगी", qty: 10, unit: "pack", unitPricePaise: 1400, rawUtterance: "10 मैगी" });
+assert.equal(findItemStock(itemMatchDb, "Maggi")?.name, "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggie")?.name, "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggi packet")?.name, "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggi ka packet")?.name, "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Coconut Oil"), null);
+assert.equal(suggestCatalogItem(itemMatchDb, "Coconut Oil"), "Oil");
+assert.equal(findItemStock(itemMatchDb, "Tea Biscuit"), null);
+assert.equal(suggestCatalogItem(itemMatchDb, "Tea Biscuit"), "Tea");
+const itemMatchEnDb = openDb(":memory:");
+seedIfEmpty(itemMatchEnDb);
+recordStockIn(itemMatchEnDb, { item: "Maggi", qty: 10, unit: "pack", unitPricePaise: 1400, rawUtterance: "10 Maggi" });
+assert.equal(findItemStock(itemMatchEnDb, "मैगी")?.name, "Maggi");
+assert.equal(findItemStock(itemMatchEnDb, "Maggie")?.name, "Maggi");
+assert.equal(findItemStock(itemMatchEnDb, "मैगी पैकेट")?.name, "Maggi");
+itemMatchEnDb.close();
+itemMatchDb.close();
+
+// Item 3: correction accepts a spoken item name with quantity/unit in it.
+const corr3Db = openDb(":memory:");
+seedIfEmpty(corr3Db);
+addCreditEntry(corr3Db, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+const corr3 = correctLastEntry(corr3Db, {
+  customer: "Ramesh",
+  newItems: [{ name: "चावल 2 kg", qty: 1, unit: "kg" }],
+  rawUtterance: "1 kg rice",
+});
+assert.equal(corr3.totalPaise, 5500);
+const corr3Items = corr3Db
+  .prepare(`SELECT i.name AS name, ei.qty AS qty, ei.unit AS unit FROM entry_items ei JOIN items i ON i.id = ei.item_id WHERE ei.entry_id = ?`)
+  .all(corr3.newEntryId) as unknown as { name: string; qty: number; unit: string }[];
+assert.equal(corr3Items.length, 1);
+assert.equal(corr3Items[0]?.name, "Rice");
+assert.equal(corr3Items[0]?.qty, 1);
+assert.equal(corr3Items[0]?.unit, "kg");
+corr3Db.close();
+
+// Item 4: a correction that changes nothing writes nothing.
+const noopDb = openDb(":memory:");
+seedIfEmpty(noopDb);
+addCreditEntry(noopDb, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+const noopEntriesBefore = (noopDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+assert.throws(
+  () =>
+    correctLastEntry(noopDb, {
+      customer: "Ramesh",
+      newItems: [{ name: "Rice", qty: 2, unit: "kg" }],
+      rawUtterance: "same",
+    }),
+  /no_change/,
+);
+assert.equal((noopDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, noopEntriesBefore);
+assert.equal(findItemStock(noopDb, "Rice")?.qty, 23);
+const noopStatus = noopDb.prepare("SELECT status FROM entries ORDER BY id DESC LIMIT 1").get() as unknown as { status: string };
+assert.equal(noopStatus.status, "active");
+noopDb.close();
 
 console.log("wave B ledger fixes ok");
 console.log("wave A ledger fixes ok");
