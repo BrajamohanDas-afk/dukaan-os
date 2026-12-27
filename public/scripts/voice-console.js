@@ -75,6 +75,23 @@ export async function fetchWithAuth(url, options = {}) {
   return lastResponse;
 }
 
+export async function fetchVoiceWithRetry(url, options = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetchWithAuth(url, options);
+      if (attempt === 0 && (response.status === 502 || response.status === 503 || response.status === 504)) {
+        continue;
+      }
+      return response;
+    } catch (error) {
+      if (error && error.name === "AbortError") throw error;
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error("voice request failed");
+}
+
 class ConsoleError extends Error {
   constructor(message) {
     super(message);
@@ -666,7 +683,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
   async function requestVoice(blob, language, recordingId) {
     let response;
     try {
-      response = await fetchWithAuth(`/api/voice?language=${encodeURIComponent(language || "auto")}`, {
+      response = await fetchVoiceWithRetry(`/api/voice?language=${encodeURIComponent(language || "auto")}`, {
         method: "POST",
         headers: { "content-type": "audio/wav", "x-recording-id": recordingId },
         body: blob,

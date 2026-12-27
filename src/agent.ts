@@ -472,10 +472,12 @@ interface SessionState {
 }
 const sessions = new Map<string, SessionState>();
 const recordingCache = new Map<string, CachedUtterance>();
+const recordingInFlight = new Map<string, Promise<VoiceResult>>();
 
 export function resetConversationState(): void {
   sessions.clear();
   recordingCache.clear();
+  recordingInFlight.clear();
 }
 
 function replyWords(text: string): string[] {
@@ -1186,7 +1188,7 @@ function executeTool(db: DatabaseSync, name: string, rawArgs: string, transcript
   const wrote = outcome.ok && outcome.text !== FALLBACK_CONFIRMATION && Object.hasOwn(WRITE_TOOLS, name);
   return { confirmation: outcome.text, wrote, ...(outcome.pending !== undefined ? { pending: outcome.pending } : {}) };
 }
-export async function handleUtterance(
+async function processUtterance(
   db: DatabaseSync,
   apiKey: string,
   audio: Buffer,
@@ -1519,4 +1521,35 @@ export async function handleUtterance(
     }
   }
   return result;
+}
+
+export async function handleUtterance(
+  db: DatabaseSync,
+  apiKey: string,
+  audio: Buffer,
+  requestedLanguage?: string | null,
+  sessionId = "default",
+  recordingId?: string | null,
+): Promise<VoiceResult> {
+  if (recordingId === undefined || recordingId === null || recordingId === "") {
+    return processUtterance(db, apiKey, audio, requestedLanguage, sessionId, recordingId);
+  }
+  const now = Date.now();
+  const cached = recordingCache.get(recordingId);
+  if (cached !== undefined) {
+    if (now - cached.at < RECORDING_CACHE_MS) return { ...cached.result, duplicate: true };
+    recordingCache.delete(recordingId);
+  }
+  const running = recordingInFlight.get(recordingId);
+  if (running !== undefined) {
+    const result = await running;
+    return { ...result, duplicate: true };
+  }
+  const task = processUtterance(db, apiKey, audio, requestedLanguage, sessionId, recordingId);
+  recordingInFlight.set(recordingId, task);
+  try {
+    return await task;
+  } finally {
+    if (recordingInFlight.get(recordingId) === task) recordingInFlight.delete(recordingId);
+  }
 }

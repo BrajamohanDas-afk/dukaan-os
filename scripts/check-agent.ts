@@ -84,6 +84,7 @@ let mockSttFailures = 0;
 let mockIntentFailures = 0;
 let mockChatFailures = 0;
 let mockTtsStatus = 200;
+let mockSttGate: Promise<void> | null = null;
 let mockTranslateText: string | null = null;
 let lastSttKeyterms: string[] | null = null;
 const capturedTtsTexts: { text: string; language_code?: string | undefined }[] = [];
@@ -106,6 +107,7 @@ const mockFetch: typeof fetch = async (input, init) => {
       mockSttFailures -= 1;
       return new Response("stt unavailable", { status: 503 });
     }
+    if (mockSttGate !== null) await mockSttGate;
     lastSttKeyterms = null;
     if (init?.body instanceof FormData) {
       const raw = init.body.get("keyterms");
@@ -1197,6 +1199,38 @@ console.log("Item 5 earlier-saved wording ok");
   item6Db.close();
 }
 console.log("Item 6 honorifics ok");
+
+// Item 7: same recording id while the first request is still running
+{
+  const item7Db = openDb(":memory:");
+  seedIfEmpty(item7Db);
+  addCreditEntry(item7Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+  configureMock("Ramesh ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  let releaseStt!: () => void;
+  mockSttGate = new Promise<void>((resolve) => {
+    releaseStt = resolve;
+  });
+  const first = handleUtterance(item7Db, "test-key", Buffer.from("fake-audio"), null, "i7", "i7-same-id");
+  const second = handleUtterance(item7Db, "test-key", Buffer.from("fake-audio"), null, "i7", "i7-same-id");
+  releaseStt();
+  mockSttGate = null;
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.ok(firstResult.confirmation.includes("Ramesh's khata"), firstResult.confirmation);
+  assert.equal(secondResult.confirmation, firstResult.confirmation);
+  assert.equal(secondResult.duplicate, true);
+  assert.equal((item7Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n, 2);
+  assert.equal(getStock(item7Db, "Sugar")[0]?.qty, 14);
+  item7Db.close();
+}
+console.log("Item 7 server in-flight recording ok");
 
 db.close();
 console.log("agent check ok");
