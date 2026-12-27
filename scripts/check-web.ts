@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 
 const store = new Map<string, string>();
 (globalThis as unknown as Record<string, unknown>).sessionStorage = {
@@ -37,3 +38,12 @@ assert.equal(attempts, 2);
 assert.equal(headersSeen[0]?.["x-recording-id"], "rec-one");
 assert.equal(headersSeen[1]?.["x-recording-id"], "rec-one");
 console.log("Item 7 web voice retry ok");
+
+const readmeText = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+if (/\bCI workflow\b/i.test(readmeText)) {
+  assert.ok(
+    existsSync(new URL("../.github/workflows/check.yml", import.meta.url)),
+    "README mentions CI workflow but .github/workflows/check.yml is missing",
+  );
+}
+console.log("Item 8 README and workflow match ok");

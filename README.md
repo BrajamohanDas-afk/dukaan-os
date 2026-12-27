@@ -179,7 +179,7 @@ Audio is synthetic speech from the same text-to-speech helper, not recorded shop
 - **Single shared PIN**: the server protects `/api/ledger` and `/api/voice` with one shop PIN (`DUKAAN_PIN`), not individual user accounts or roles; an overall daily voice cap is set by `DUKAAN_DAILY_VOICE_LIMIT`.
 - **Network failures**: Sarvam calls time out; speech-to-text and intent retry once, and voice output failure returns HTTP 200 with the text and `audio_failed: true` instead of failing the write. Chat errors still return HTTP 500 with a plain message logged on the server; there is no offline queue.
 - **Bookkeeping aid**: balances are a memory aid for the shopkeeper, not accounting or tax advice.
-- **Test tooling**: assertion scripts `scripts/check.ts`, `scripts/check-agent.ts`, `scripts/check-server.ts` (run by `npm run check`), plus the eval script and CI workflow.
+- **Test tooling**: assertion scripts `scripts/check.ts`, `scripts/check-agent.ts`, `scripts/check-server.ts`, `scripts/check-web.ts` (run by `npm run check`), plus the eval script.
 
 ## Roadmap / Later
 
