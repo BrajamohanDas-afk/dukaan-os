@@ -35,6 +35,22 @@ function sendJson(res: ServerResponse, data: unknown, status: number): void {
 const db = openDb(DB_PATH);
 seedIfEmpty(db);
 const API_KEY = process.env.SARVAM_API_KEY ?? "";
+const PIN = process.env.DUKAAN_PIN || "1234";
+if (!process.env.DUKAAN_PIN) console.log("DUKAAN_PIN not set; using default PIN 1234");
+
+// shortcut: in-memory per-IP limits reset on restart and aren't shared across instances.
+const buckets = new Map<string, { count: number; resetAt: number }>();
+function rateLimited(key: string, limit: number, windowMs: number): boolean {
+  const now = Date.now();
+  for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
+  const bucket = buckets.get(key);
+  if (bucket === undefined) {
+    buckets.set(key, { count: 1, resetAt: now + windowMs });
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > limit;
+}
 
 async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -61,11 +77,24 @@ const server = createServer(async (req, res) => {
     sendJson(res, { ok: true }, 200);
     return;
   }
-  if (url.pathname === "/api/ledger") {
-    sendJson(res, ledgerSnapshot(db), 200);
-    return;
-  }
-  if (req.method === "POST" && url.pathname === "/api/voice") {
+  if (url.pathname === "/api/ledger" || (req.method === "POST" && url.pathname === "/api/voice")) {
+    const ip = req.socket.remoteAddress ?? "unknown";
+    if (req.headers["x-pin"] !== PIN) {
+      if (rateLimited(`auth:${ip}`, 10, 60_000)) {
+        sendJson(res, { error: "rate_limited", message: "Too many wrong PIN attempts. Wait a minute." }, 429);
+      } else {
+        sendJson(res, { error: "unauthorized" }, 401);
+      }
+      return;
+    }
+    if (url.pathname === "/api/ledger") {
+      sendJson(res, ledgerSnapshot(db), 200);
+      return;
+    }
+    if (rateLimited(`voice:${ip}`, 20, 60_000)) {
+      sendJson(res, { error: "rate_limited", message: "Too many voice requests. Wait a minute." }, 429);
+      return;
+    }
     if (API_KEY === "") {
       sendJson(res, { error: "missing_key", message: "SARVAM_API_KEY is not set" }, 500);
       return;
@@ -78,7 +107,9 @@ const server = createServer(async (req, res) => {
       }
       const rawLanguage = url.searchParams.get("language")?.trim() ?? "";
       const language = isResponseLanguage(rawLanguage) ? rawLanguage : null;
-      const result = await handleUtterance(db, API_KEY, audio, language);
+      const rawSession = req.headers["x-session-id"];
+      const sessionId = typeof rawSession === "string" && rawSession !== "" ? rawSession.slice(0, 64) : "default";
+      const result = await handleUtterance(db, API_KEY, audio, language, sessionId);
       sendJson(res, result, 200);
     } catch (error) {
       sendJson(res, { error: "voice_failed", message: error instanceof Error ? error.message : String(error) }, 500);

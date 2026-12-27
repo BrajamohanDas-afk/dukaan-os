@@ -243,7 +243,6 @@ const ITEM_ALIASES: Record<string, string> = {
   "गेहूं का आटा": "Flour",
   "गेहूँ का आटा": "Flour",
   floor: "Flour",
-  maida: "Flour",
   "கோதுமை மாவு": "Flour",
   "மாவு": "Flour",
   "పిండి": "Flour",
@@ -341,7 +340,7 @@ export interface ItemInput {
 }
 
 export interface CreditEntryInput {
-  customer: string;
+  customer?: string;
   items: ItemInput[];
   totalPaise: number;
   paidPaise: number;
@@ -461,6 +460,99 @@ interface ItemRow {
 
 function normName(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+type UnitDimension = "mass" | "volume" | "count";
+
+interface UnitSpec {
+  dimension: UnitDimension;
+  factor: number;
+}
+
+const UNIT_SPECS: Record<string, UnitSpec> = {
+  kg: { dimension: "mass", factor: 1 },
+  kgs: { dimension: "mass", factor: 1 },
+  kilo: { dimension: "mass", factor: 1 },
+  kilos: { dimension: "mass", factor: 1 },
+  kilogram: { dimension: "mass", factor: 1 },
+  kilograms: { dimension: "mass", factor: 1 },
+  g: { dimension: "mass", factor: 0.001 },
+  gm: { dimension: "mass", factor: 0.001 },
+  gms: { dimension: "mass", factor: 0.001 },
+  gram: { dimension: "mass", factor: 0.001 },
+  grams: { dimension: "mass", factor: 0.001 },
+  paav: { dimension: "mass", factor: 0.25 },
+  pav: { dimension: "mass", factor: 0.25 },
+  "aadha kilo": { dimension: "mass", factor: 0.5 },
+  "adha kilo": { dimension: "mass", factor: 0.5 },
+  "aadha kg": { dimension: "mass", factor: 0.5 },
+  "adha kg": { dimension: "mass", factor: 0.5 },
+  "half kg": { dimension: "mass", factor: 0.5 },
+  "half kilo": { dimension: "mass", factor: 0.5 },
+  "aadha": { dimension: "mass", factor: 0.5 },
+  "dedh kilo": { dimension: "mass", factor: 1.5 },
+  "dedh kg": { dimension: "mass", factor: 1.5 },
+  "dedh": { dimension: "mass", factor: 1.5 },
+  "dhai kilo": { dimension: "mass", factor: 2.5 },
+  "dhai kg": { dimension: "mass", factor: 2.5 },
+  "dhai": { dimension: "mass", factor: 2.5 },
+  "sawa kilo": { dimension: "mass", factor: 1.25 },
+  "sawa kg": { dimension: "mass", factor: 1.25 },
+  pao: { dimension: "mass", factor: 0.25 },
+  "ग्राम": { dimension: "mass", factor: 0.001 },
+  "किलो": { dimension: "mass", factor: 1 },
+  "किलोग्राम": { dimension: "mass", factor: 1 },
+  "पाव": { dimension: "mass", factor: 0.25 },
+  "आधा किलो": { dimension: "mass", factor: 0.5 },
+  "डेढ़ किलो": { dimension: "mass", factor: 1.5 },
+  "डेढ किलो": { dimension: "mass", factor: 1.5 },
+  "ढाई किलो": { dimension: "mass", factor: 2.5 },
+  "दर्जन": { dimension: "count", factor: 12 },
+  "लीटर": { dimension: "volume", factor: 1 },
+  "मिलीलीटर": { dimension: "volume", factor: 0.001 },
+  l: { dimension: "volume", factor: 1 },
+  lt: { dimension: "volume", factor: 1 },
+  liter: { dimension: "volume", factor: 1 },
+  litre: { dimension: "volume", factor: 1 },
+  liters: { dimension: "volume", factor: 1 },
+  litres: { dimension: "volume", factor: 1 },
+  ml: { dimension: "volume", factor: 0.001 },
+  milliliter: { dimension: "volume", factor: 0.001 },
+  millilitre: { dimension: "volume", factor: 0.001 },
+  milliliters: { dimension: "volume", factor: 0.001 },
+  millilitres: { dimension: "volume", factor: 0.001 },
+  pc: { dimension: "count", factor: 1 },
+  pcs: { dimension: "count", factor: 1 },
+  piece: { dimension: "count", factor: 1 },
+  pieces: { dimension: "count", factor: 1 },
+  nos: { dimension: "count", factor: 1 },
+  no: { dimension: "count", factor: 1 },
+  unit: { dimension: "count", factor: 1 },
+  units: { dimension: "count", factor: 1 },
+  pack: { dimension: "count", factor: 1 },
+  packs: { dimension: "count", factor: 1 },
+  packet: { dimension: "count", factor: 1 },
+  packets: { dimension: "count", factor: 1 },
+  pkt: { dimension: "count", factor: 1 },
+  pkts: { dimension: "count", factor: 1 },
+  dozen: { dimension: "count", factor: 12 },
+  dz: { dimension: "count", factor: 12 },
+  "aadha dozen": { dimension: "count", factor: 6 },
+};
+
+function roundQty(value: number): number {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+export function convertQty(qty: number, fromUnit: string, toUnit: string): number | null {
+  const from = normName(fromUnit);
+  const to = normName(toUnit);
+  if (from === to) return qty;
+  const fromSpec = UNIT_SPECS[from];
+  const toSpec = UNIT_SPECS[to];
+  if (fromSpec === undefined || toSpec === undefined) return null;
+  if (fromSpec.dimension !== toSpec.dimension) return null;
+  return roundQty((qty * fromSpec.factor) / toSpec.factor);
 }
 
 interface IndicScriptRange {
@@ -607,11 +699,27 @@ function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
     const exact = all.find((row) => row.name_norm === target);
     if (exact) return exact;
   }
-  for (const target of candidates) {
-    const partial = all.find((row) => row.name_norm.includes(target) || target.includes(row.name_norm));
-    if (partial) return partial;
-  }
   return undefined;
+}
+
+function itemQty(row: ItemRow, qty: number, unit: string): number {
+  const converted = convertQty(qty, unit, row.unit);
+  if (converted === null) throw new Error(`unit_mismatch:${row.name}:${row.unit}:${unit}`);
+  return converted;
+}
+
+export function suggestCatalogItem(db: DatabaseSync, name: string): string | null {
+  const all = db.prepare("SELECT name, name_norm FROM items").all() as unknown as { name: string; name_norm: string }[];
+  for (const token of normName(name).split(/\s+/)) {
+    if (token.length < 3) continue;
+    const alias = ITEM_ALIASES[token];
+    const candidates = alias !== undefined ? [normName(alias), token] : [token];
+    for (const candidate of candidates) {
+      const exact = all.find((row) => row.name_norm === candidate);
+      if (exact) return exact.name;
+    }
+  }
+  return null;
 }
 
 
@@ -632,30 +740,34 @@ export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): Credi
   if (!Number.isInteger(input.paidPaise) || input.paidPaise < 0 || input.paidPaise > input.totalPaise) {
     throw new Error("bad_args");
   }
+  const customerName = input.customer?.trim() ?? "";
+  const fullyPaid = input.totalPaise - input.paidPaise <= 0;
+  if (customerName === "" && !fullyPaid) throw new Error("customer_required");
   db.exec("BEGIN");
   try {
-    const customer = findOrCreateCustomer(db, input.customer);
-    const kind = input.totalPaise - input.paidPaise > 0 ? "credit" : "cash_sale";
+    const customer = customerName === "" ? null : findOrCreateCustomer(db, customerName);
+    const kind = fullyPaid ? "cash_sale" : "credit";
     const info = db
       .prepare("INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance) VALUES (?, ?, ?, ?, ?)")
-      .run(customer.id, kind, input.totalPaise, input.paidPaise, input.rawUtterance);
+      .run(customer?.id ?? null, kind, input.totalPaise, input.paidPaise, input.rawUtterance);
     const entryId = Number(info.lastInsertRowid);
     for (const item of input.items) {
       const row = findItem(db, item.name);
       if (!row) throw new Error("unknown_product:" + item.name);
-      if (row.stock_qty < item.qty) {
+      const qty = itemQty(row, item.qty, item.unit);
+      if (row.stock_qty < qty) {
         throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
       }
-      db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(entryId, row.id, item.qty, item.unit);
-      db.prepare("UPDATE items SET stock_qty = stock_qty - ? WHERE id = ?").run(item.qty, row.id);
+      db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(entryId, row.id, qty, row.unit);
+      db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty - ?, 6) WHERE id = ?").run(qty, row.id);
     }
     db.exec("COMMIT");
     return {
       entryId,
-      customer: customer.name,
+      customer: customer?.name ?? "",
       totalPaise: input.totalPaise,
       paidPaise: input.paidPaise,
-      balancePaise: customerBalance(db, customer.id),
+      balancePaise: customer === null ? 0 : customerBalance(db, customer.id),
     };
   } catch (error) {
     db.exec("ROLLBACK");
@@ -706,7 +818,7 @@ export function catalogTotal(db: DatabaseSync, items: ItemInput[]): number | nul
   for (const item of items) {
     const row = findItem(db, item.name);
     if (!row || row.price_paise <= 0) return null;
-    total += item.qty * row.price_paise;
+    total += itemQty(row, item.qty, item.unit) * row.price_paise;
   }
   return Math.round(total);
 }
@@ -743,10 +855,11 @@ export function recordStockIn(db: DatabaseSync, input: StockInInput): StockResul
     const reason = "stock_in: " + input.rawUtterance;
     const existing = findItem(db, input.item);
     if (existing) {
-      const newQty = existing.stock_qty + input.qty;
+      const qty = itemQty(existing, input.qty, input.unit);
+      const newQty = roundQty(existing.stock_qty + qty);
       const newPrice = input.unitPricePaise !== null ? input.unitPricePaise : existing.price_paise;
       db.prepare("UPDATE items SET stock_qty = ?, price_paise = ? WHERE id = ?").run(newQty, newPrice, existing.id);
-      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(existing.id, input.qty, reason);
+      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(existing.id, qty, reason);
       db.exec("COMMIT");
       return { name: existing.name, unit: existing.unit, qty: newQty, pricePaise: newPrice };
     }
@@ -765,17 +878,18 @@ export function recordStockIn(db: DatabaseSync, input: StockInInput): StockResul
   }
 }
 
-export function adjustStock(db: DatabaseSync, item: string, deltaQty: number, reason: string): StockResult {
+export function adjustStock(db: DatabaseSync, item: string, deltaQty: number, reason: string, unit?: string): StockResult {
   db.exec("BEGIN");
   try {
     const row = findItem(db, item);
     if (!row) throw new Error("unknown_product:" + item);
-    const newQty = row.stock_qty + deltaQty;
+    const delta = unit === undefined ? deltaQty : itemQty(row, deltaQty, unit);
+    const newQty = roundQty(row.stock_qty + delta);
     if (newQty < 0) {
       throw new Error("negative_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
     }
     db.prepare("UPDATE items SET stock_qty = ? WHERE id = ?").run(newQty, row.id);
-    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(row.id, deltaQty, reason);
+    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(row.id, delta, reason);
     db.exec("COMMIT");
     return { name: row.name, unit: row.unit, qty: newQty, pricePaise: row.price_paise };
   } catch (error) {
@@ -883,7 +997,10 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
       }
       const itemsToUse: ItemInput[] =
         input.newItems ?? oldItems.map((oldItem) => ({ name: oldItem.name, qty: oldItem.qty, unit: oldItem.unit }));
-      const total = input.newTotalPaise ?? original.amount_paise;
+      // Reprice from the catalog when the shopkeeper fixed a quantity without
+      // speaking a new total, otherwise the old amount would stick to new qty.
+      const repriced = input.newTotalPaise === undefined && input.newItems !== undefined ? catalogTotal(db, input.newItems) : null;
+      const total = input.newTotalPaise ?? repriced ?? original.amount_paise;
       const paid = input.newPaidPaise ?? original.paid_paise;
       if (!Number.isInteger(total) || total <= 0 || !Number.isInteger(paid) || paid < 0 || paid > total) {
         throw new Error("bad_args");
@@ -898,16 +1015,17 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
       for (const item of itemsToUse) {
         const row = findItem(db, item.name);
         if (!row) throw new Error("unknown_product:" + item.name);
-        if (row.stock_qty < item.qty) {
+        const qty = itemQty(row, item.qty, item.unit);
+        if (row.stock_qty < qty) {
           throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
         }
         db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(
           newEntryId,
           row.id,
-          item.qty,
-          item.unit,
+          qty,
+          row.unit,
         );
-        db.prepare("UPDATE items SET stock_qty = stock_qty - ? WHERE id = ?").run(item.qty, row.id);
+        db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty - ?, 6) WHERE id = ?").run(qty, row.id);
       }
       resultKind = kind;
       resultTotal = total;

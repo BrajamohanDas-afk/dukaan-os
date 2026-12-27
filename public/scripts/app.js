@@ -1,7 +1,7 @@
 /* Dukaan-OS workspace: ledger stats, khata, stock and recent entries.
    Data comes only from /api/ledger; all API strings enter the DOM as text. */
 
-import { createVoiceConsole } from "./voice-console.js";
+import { createVoiceConsole, fetchWithAuth } from "./voice-console.js";
 
 const LANG_KEY = "dukaan.lang";
 const REFRESH_MS = 2500;
@@ -512,7 +512,7 @@ async function refreshLedger(options = {}) {
   const seq = ++requestSeq;
   refreshing = true;
   try {
-    const response = await fetch("/api/ledger", {
+    const response = await fetchWithAuth("/api/ledger", {
       cache: "no-store",
       headers: { accept: "application/json" },
     });

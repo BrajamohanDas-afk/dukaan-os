@@ -4,6 +4,7 @@ import {
   adjustStock,
   catalogTotal,
   clearStock,
+  convertQty,
   correctLastEntry,
   customerKey,
   findCustomerByName,
@@ -21,6 +22,7 @@ import {
   recordStockIn,
   seedIfEmpty,
   setItemPrice,
+  suggestCatalogItem,
 } from "../src/db.ts";
 
 const db = openDb(":memory:");
@@ -373,7 +375,10 @@ assert.equal(findItemStock(aliasDb, "പഞ്ചസാര")?.name, "Sugar");
 assert.equal(findItemStock(aliasDb, "ਖੰਡ")?.name, "Sugar");
 assert.equal(findItemStock(aliasDb, "ଚିନି")?.name, "Sugar");
 assert.equal(findItemStock(aliasDb, "floor")?.name, "Flour");
-assert.equal(findItemStock(aliasDb, "maida")?.name, "Flour");
+assert.equal(findItemStock(aliasDb, "maida"), null);
+assert.equal(findItemStock(aliasDb, "Coconut Oil"), null);
+assert.equal(findItemStock(aliasDb, "Tea Biscuit"), null);
+assert.equal(findItemStock(aliasDb, "Dalda"), null);
 assert.equal(findItemStock(aliasDb, "suger")?.name, "Sugar");
 assert.equal(findItemStock(aliasDb, "rise")?.name, "Rice");
 assert.equal(findItemStock(aliasDb, "தேநீர்")?.name, "Tea");
@@ -813,5 +818,132 @@ assert.deepEqual(lastEntryContext(ctxDb), {
 });
 ctxDb.close();
 
+// unit conversion: grams, paav, aadha/dedh/dhai kilo, dozen
+assert.equal(convertQty(500, "gram", "kg"), 0.5);
+assert.equal(convertQty(5, "g", "kg"), 0.005);
+assert.equal(convertQty(1, "paav", "kg"), 0.25);
+assert.equal(convertQty(1, "aadha kilo", "kg"), 0.5);
+assert.equal(convertQty(1, "dedh kilo", "kg"), 1.5);
+assert.equal(convertQty(1, "dhai kilo", "kg"), 2.5);
+assert.equal(convertQty(1, "dozen", "pack"), 12);
+assert.equal(convertQty(1, "kg", "litre"), null);
+
+const unitDb = openDb(":memory:");
+seedIfEmpty(unitDb);
+assert.equal(catalogTotal(unitDb, [{ name: "Sugar", qty: 500, unit: "gram" }]), 2250);
+const gramSale = addCreditEntry(unitDb, {
+  customer: "Ramesh",
+  items: [{ name: "Sugar", qty: 500, unit: "gram" }],
+  totalPaise: 2250,
+  paidPaise: 0,
+  rawUtterance: "500 gram cheeni",
+});
+assert.equal(gramSale.balancePaise, 2250);
+assert.equal(findItemStock(unitDb, "Sugar")?.qty, 14.5);
+addCreditEntry(unitDb, {
+  customer: "Ramesh",
+  items: [{ name: "Sugar", qty: 5, unit: "gram" }],
+  totalPaise: 100,
+  paidPaise: 0,
+  rawUtterance: "5 gram cheeni",
+});
+assert.equal(findItemStock(unitDb, "Sugar")?.qty, 14.495);
+assert.equal(catalogTotal(unitDb, [{ name: "Sugar", qty: 1, unit: "paav" }]), 1125);
+assert.equal(catalogTotal(unitDb, [{ name: "Sugar", qty: 1, unit: "dedh kilo" }]), 6750);
+recordStockIn(unitDb, { item: "Sugar", qty: 500, unit: "gram", unitPricePaise: null, rawUtterance: "500 gram cheeni aayi" });
+assert.equal(findItemStock(unitDb, "Sugar")?.qty, 14.995);
+recordStockIn(unitDb, { item: "Tea", qty: 1, unit: "dozen", unitPricePaise: null, rawUtterance: "1 dozen chai patti aayi" });
+assert.equal(findItemStock(unitDb, "Tea")?.qty, 22);
+const dozenSale = addCreditEntry(unitDb, {
+  customer: "Ramesh",
+  items: [{ name: "Tea", qty: 1, unit: "dozen" }],
+  totalPaise: 180000,
+  paidPaise: 0,
+  rawUtterance: "1 dozen chai patti",
+});
+assert.equal(dozenSale.balancePaise, 182350);
+assert.equal(findItemStock(unitDb, "Tea")?.qty, 10);
+unitDb.close();
+
+// kilogram sale over-count rejection must not touch stock
+const convDb = openDb(":memory:");
+seedIfEmpty(convDb);
+assert.throws(
+  () =>
+    addCreditEntry(convDb, {
+      customer: "Ramesh",
+      items: [{ name: "Sugar", qty: 50000, unit: "gram" }],
+      totalPaise: 225000,
+      paidPaise: 0,
+      rawUtterance: "50 kg cheeni",
+    }),
+  /insufficient_stock:Sugar:15:kg/,
+);
+assert.equal(findItemStock(convDb, "Sugar")?.qty, 15);
+
+// walk-in cash sale without a customer (fully paid) works; partial without customer is refused
+const walkIn = addCreditEntry(convDb, {
+  items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+  totalPaise: 9000,
+  paidPaise: 9000,
+  rawUtterance: "2 kilo cheeni cash",
+});
+assert.equal(walkIn.customer, "");
+assert.equal(walkIn.balancePaise, 0);
+const walkInRow = convDb
+  .prepare("SELECT customer_id, kind FROM entries WHERE id = ?")
+  .get(walkIn.entryId) as unknown as { customer_id: number | null; kind: string };
+assert.equal(walkInRow.customer_id, null);
+assert.equal(walkInRow.kind, "cash_sale");
+assert.equal(findItemStock(convDb, "Sugar")?.qty, 13);
+assert.throws(
+  () =>
+    addCreditEntry(convDb, {
+      items: [{ name: "Rice", qty: 1, unit: "kg" }],
+      totalPaise: 5500,
+      paidPaise: 0,
+      rawUtterance: "1 kilo chawal udhaar",
+    }),
+  /customer_required/,
+);
+assert.equal(findItemStock(convDb, "Rice")?.qty, 25);
+convDb.close();
+
+// quantity correction without a new total reprices from the catalog
+const repriceDb = openDb(":memory:");
+seedIfEmpty(repriceDb);
+const riceSale = addCreditEntry(repriceDb, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 0,
+  rawUtterance: "2 kilo chawal 110 rupaye",
+});
+const riceFix = correctLastEntry(repriceDb, {
+  customer: "Ramesh",
+  newItems: [{ name: "Rice", qty: 1, unit: "kg" }],
+  rawUtterance: "2 kilo nahi 1 kilo",
+});
+assert.equal(riceFix.totalPaise, 5500);
+assert.equal(riceFix.balancePaise, 5500);
+assert.equal(findItemStock(repriceDb, "Rice")?.qty, 24);
+assert.equal(riceSale.entryId, riceFix.originalEntryId);
+const repricedItems = repriceDb
+  .prepare("SELECT qty, unit FROM entry_items WHERE entry_id = ?")
+  .all(riceFix.newEntryId) as unknown as { qty: number; unit: string }[];
+assert.equal(repricedItems.length, 1);
+assert.equal(repricedItems[0]?.qty, 1);
+assert.equal(repricedItems[0]?.unit, "kg");
+repriceDb.close();
+
+// suggestion for a new product that shares a catalog word
+const sugDb = openDb(":memory:");
+seedIfEmpty(sugDb);
+assert.equal(suggestCatalogItem(sugDb, "Coconut Oil"), "Oil");
+assert.equal(suggestCatalogItem(sugDb, "Tea Biscuit"), "Tea");
+assert.equal(suggestCatalogItem(sugDb, "maida"), null);
+assert.equal(suggestCatalogItem(sugDb, "Dalda"), null);
+
+console.log("unit and product fixes ok");
 console.log("ledger check ok");
 db.close();

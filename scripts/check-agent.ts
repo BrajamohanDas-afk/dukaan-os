@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { addCreditEntry, findCustomerByName, getStock, openDb, recordStockIn, seedIfEmpty } from "../src/db.ts";
-import { handleUtterance, isPlausiblePersonName, type VoiceResult } from "../src/agent.ts";
+import { classifyConfirmation, handleUtterance, isPlausiblePersonName, type VoiceResult } from "../src/agent.ts";
 import { resolveResponseLanguage } from "../src/voice.ts";
 
 // --- isPlausiblePersonName ---
@@ -232,6 +232,131 @@ configureMock("Update the price of Maggie of one packet to ₹20.", "stock_adjus
 reply = await speak(db);
 assert.ok(reply.confirmation.includes("No stock change"), `zero-delta reply was: ${reply.confirmation}`);
 console.log("adjust_stock zero delta ok");
+
+// (6) pending confirmations are isolated per session
+configureMock("SessionTestUser bought 1 kg rice for 50 rupees", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({ customer: "SessionTestUser", items: [{ name: "Rice", qty: 1, unit: "kg" }], total_paise: 5000 }),
+});
+const promptA = await handleUtterance(db, "test-key", Buffer.from("fake-audio"), null, "session-a");
+assert.ok(promptA.confirmation.includes("new customer"), `session-a prompt was: ${promptA.confirmation}`);
+configureMock("yes", "chatter", null);
+const replyB = await handleUtterance(db, "test-key", Buffer.from("fake-audio"), null, "session-b");
+assert.ok(!replyB.confirmation.startsWith("Stock cleared") && replyB.tool === null, "session-b 'yes' must not confirm session-a pending");
+assert.equal(findCustomerByName(db, "SessionTestUser"), null);
+configureMock("no", "chatter", null);
+await handleUtterance(db, "test-key", Buffer.from("fake-audio"), null, "session-a");
+assert.equal(findCustomerByName(db, "SessionTestUser"), null);
+console.log("per-session pending isolation ok");
+
+// (7) ambiguous yes+no asks again and keeps the pending action
+assert.equal(classifyConfirmation("Haan nahi rehne do"), "ambiguous");
+assert.equal(classifyConfirmation("haan"), "yes");
+assert.equal(classifyConfirmation("nahi"), "no");
+assert.equal(classifyConfirmation("nahi mat karo"), "no");
+assert.equal(classifyConfirmation("haan ji"), "yes");
+const ambDb = openDb(":memory:");
+seedIfEmpty(ambDb);
+configureMock("Add 1 kg Sugar to Mohan's khata, 45 rupees", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Mohan",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_paise: 4500,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "amb");
+assert.ok(reply.confirmation.includes("new customer"), `new customer prompt was: ${reply.confirmation}`);
+configureMock("Haan nahi rehne do", "chatter", null);
+reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "amb");
+assert.ok(reply.confirmation.includes("both yes and no"), `ambiguous reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(ambDb, "Mohan"), null, "ambiguous answer must not save the sale");
+configureMock("haan", "chatter", null);
+reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "amb");
+assert.ok(reply.confirmation.includes("Mohan's khata"), `confirm reply was: ${reply.confirmation}`);
+assert.ok(findCustomerByName(ambDb, "Mohan"));
+assert.equal(getStock(ambDb, "Sugar")[0]?.qty, 14);
+console.log("ambiguous confirmation ok");
+
+// (8) walk-in cash sale works without customer; partial without customer asks for a name
+configureMock("2 kg sugar cash, 90 rupees", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+    total_paise: 9000,
+    paid_paise: 9000,
+  }),
+});
+reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "walkin");
+assert.ok(reply.confirmation.includes("₹90 cash received. No udhaar."), `walk-in reply was: ${reply.confirmation}`);
+assert.equal(getStock(ambDb, "Sugar")[0]?.qty, 12);
+assert.equal(findCustomerByName(ambDb, "Walk-in"), null);
+configureMock("1 kg rice udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    items: [{ name: "Rice", qty: 1, unit: "kg" }],
+    total_paise: 5500,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(ambDb, "test-key", Buffer.from("fake-audio"), null, "walkin");
+assert.ok(reply.confirmation.includes("For udhaar I need the customer's name"), `no-customer udhaar reply was: ${reply.confirmation}`);
+assert.equal(getStock(ambDb, "Rice")[0]?.qty, 25);
+ambDb.close();
+console.log("walk-in cash sale ok");
+
+// (9) a refusal is not cached, so retrying after stock-in succeeds right away
+const retryDb = openDb(":memory:");
+seedIfEmpty(retryDb);
+addCreditEntry(retryDb, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+const bigFlourArgs = JSON.stringify({
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 100, unit: "kg" }],
+  total_paise: 420000,
+  paid_paise: 0,
+});
+configureMock("Ramesh ko 100 kg flour udhaar", "credit", { name: "add_credit_entry", arguments: bigFlourArgs });
+reply = await handleUtterance(retryDb, "test-key", Buffer.from("fake-audio"), null, "retry");
+assert.ok(reply.confirmation.includes("Not enough Flour in stock"), `refusal reply was: ${reply.confirmation}`);
+recordStockIn(retryDb, { item: "Flour", qty: 100, unit: "kg", unitPricePaise: null, rawUtterance: "100 kg flour aaya" });
+reply = await handleUtterance(retryDb, "test-key", Buffer.from("fake-audio"), null, "retry");
+assert.ok(reply.confirmation.includes("Ramesh's khata"), `retry after stock-in reply was: ${reply.confirmation}`);
+assert.equal(getStock(retryDb, "Flour")[0]?.qty, 19);
+retryDb.close();
+console.log("refusal not cached ok");
+
+// (10) new-product suggestion asks instead of merging into a catalog item
+configureMock("2 litre coconut oil udhaar, 600 rupees", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Coconut Oil", qty: 2, unit: "litre" }],
+    total_paise: 60000,
+    paid_paise: 0,
+  }),
+});
+const sugDb = openDb(":memory:");
+seedIfEmpty(sugDb);
+addCreditEntry(sugDb, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+reply = await handleUtterance(sugDb, "test-key", Buffer.from("fake-audio"), null, "suggest");
+assert.ok(reply.confirmation.includes("Did you mean Oil?"), `suggestion reply was: ${reply.confirmation}`);
+assert.equal(getStock(sugDb, "Oil")[0]?.price_paise, 14000);
+assert.equal(getStock(sugDb, "Oil")[0]?.qty, 12);
+sugDb.close();
+console.log("product suggestion ok");
 
 db.close();
 console.log("agent check ok");

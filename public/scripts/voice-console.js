@@ -23,6 +23,27 @@ const COPY = {
   nothingRecorded: "Nothing recorded. Hold the button, speak, then release.",
 };
 
+export async function fetchWithAuth(url, options = {}) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let sid = sessionStorage.getItem("dukaan.sid");
+    if (!sid) {
+      sid = crypto.randomUUID();
+      sessionStorage.setItem("dukaan.sid", sid);
+    }
+    const pin = sessionStorage.getItem("dukaan.pin") || "";
+    const response = await fetch(url, {
+      ...options,
+      headers: { ...options.headers, "x-pin": pin, "x-session-id": sid },
+    });
+    if (response.status !== 401) return response;
+    sessionStorage.removeItem("dukaan.pin");
+    const entered = window.prompt("Enter shop PIN to access the khata:");
+    if (entered === null || entered.trim() === "") return response;
+    sessionStorage.setItem("dukaan.pin", entered.trim());
+  }
+  return fetch(url, options);
+}
+
 class ConsoleError extends Error {
   constructor(message) {
     super(message);
@@ -600,7 +621,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
   async function requestVoice(blob, language) {
     let response;
     try {
-      response = await fetch(`/api/voice?language=${encodeURIComponent(language || "auto")}`, {
+      response = await fetchWithAuth(`/api/voice?language=${encodeURIComponent(language || "auto")}`, {
         method: "POST",
         headers: { "content-type": "audio/wav" },
         body: blob,
@@ -622,6 +643,12 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
       const code = data && typeof data.error === "string" ? data.error : "";
       if (code === "missing_key") {
         throw new ConsoleError("Voice is not configured on this server. Add SARVAM_API_KEY to .env and restart the server.");
+      }
+      if (response.status === 401 || code === "unauthorized") {
+        throw new ConsoleError("That PIN did not match. Try speaking again to re-enter the shop PIN.");
+      }
+      if (response.status === 429 || code === "rate_limited") {
+        throw new ConsoleError("Too many requests right now. Wait a minute, then try again.");
       }
       if (code === "empty_audio") {
         throw new ConsoleError("No audio reached the server. Hold the button, speak, then release.");

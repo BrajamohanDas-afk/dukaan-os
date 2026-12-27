@@ -4,6 +4,7 @@ import {
   adjustStock,
   catalogTotal,
   clearStock,
+  convertQty,
   correctLastEntry,
   findCustomerByName,
   findItemStock,
@@ -17,6 +18,7 @@ import {
   recordPayment,
   recordStockIn,
   setItemPrice,
+  suggestCatalogItem,
   type CorrectEntryInput,
   type ItemInput,
 } from "./db.ts";
@@ -29,7 +31,7 @@ export const FALLBACK_CONFIRMATION =
   "I could not do that. I can record a sale or payment, update stock, or check udhaar and stock. Please say it again.";
 
 const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call exactly one tool:
-- add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_paise and paid_paise are in paise; omit both when no price was spoken, the server prices items from the catalog.
+- add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_paise and paid_paise are in paise; omit both when no price was spoken, the server prices items from the catalog. For a fully paid walk-in cash sale with no customer name, omit customer and set paid_paise equal to total_paise. For any udhaar (paid_paise less than total_paise), customer is required.
 - record_payment: the customer is repaying pending udhaar; amount_paise is in paise.
 - correct_last_entry: the shopkeeper is fixing the last entry (for example "150 not 180", wrong items, or wrong payment); pass only the fields that changed.
 - get_udhaar: how much udhaar is pending, for a named customer or the whole khata.
@@ -41,6 +43,8 @@ const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shop
 - clear_stock: remove all stock by setting every item quantity to 0; destructive, the server asks for confirmation.
 - get_daily_summary: today's totals (entries, udhaar, cash received).
 Convert rupees to paise: rupees * 100.
+- Pass quantity and unit as spoken. The server converts grams to kg, ml to litre, paav (250 g), aadha kilo, dedh kilo, dhai kilo and dozen to the item's unit; do not convert them yourself.
+- Use the exact product name the speaker said; if they say a brand or a different product (for example coconut oil, not just oil), pass the full name, never a shorter catalog word.
 The utterance may be in any language; the server speaks the confirmation, so tool arguments stay in English.
 - When the utterance asks about several customers or items, pass every mentioned name in the customers or items array, not just the first.
 - When fixing a payment amount, use correct_last_entry with the customer and the corrected amount in new_amount_paise (new_paid_paise is also accepted, but prefer new_amount_paise).
@@ -61,7 +65,7 @@ const TOOLS = [
       parameters: {
         type: "object",
         properties: {
-          customer: { type: "string", description: "Customer name as spoken" },
+          customer: { type: "string", description: "Customer name as spoken. Omit only for a fully paid walk-in cash sale." },
           items: {
             type: "array",
             minItems: 1,
@@ -70,7 +74,7 @@ const TOOLS = [
               properties: {
                 name: { type: "string" },
                 qty: { type: "number" },
-                unit: { type: "string", description: "kg, litre, gram, pack, piece..." },
+                unit: { type: "string", description: "Unit as spoken: kg, gram, litre, ml, pack, piece, dozen, paav..." },
               },
               required: ["name", "qty", "unit"],
             },
@@ -78,7 +82,7 @@ const TOOLS = [
           total_paise: { type: "integer", description: "Total amount in paise, e.g. Rs 180 -> 18000. Omit if the price was not spoken." },
           paid_paise: { type: "integer", description: "Cash paid now in paise; 0 if fully on credit. Omit if the price was not spoken." },
         },
-        required: ["customer", "items"],
+        required: ["items"],
       },
     },
   },
@@ -117,7 +121,7 @@ const TOOLS = [
               properties: {
                 name: { type: "string" },
                 qty: { type: "number" },
-                unit: { type: "string", description: "kg, litre, gram, pack, piece..." },
+                unit: { type: "string", description: "Unit as spoken: kg, gram, litre, ml, pack, piece, dozen..." },
               },
               required: ["name", "qty", "unit"],
             },
@@ -191,7 +195,7 @@ const TOOLS = [
         properties: {
           item: { type: "string", description: "Item name as spoken" },
           qty: { type: "number", description: "Quantity received" },
-          unit: { type: "string", description: "kg, litre, gram, pack, piece..." },
+          unit: { type: "string", description: "Unit as spoken: kg, gram, litre, ml, pack, piece, dozen..." },
           unit_price_paise: { type: "integer", description: "Price per unit in paise, if a price was spoken" },
         },
         required: ["item", "qty", "unit"],
@@ -208,6 +212,7 @@ const TOOLS = [
         properties: {
           item: { type: "string", description: "Item name as spoken" },
           delta_qty: { type: "number", description: "Positive to add stock, negative to reduce stock" },
+          unit: { type: "string", description: "Unit as spoken for delta_qty: kg, gram, litre, ml, pack, piece, dozen..." },
           reason: { type: "string", description: "Why the stock is being adjusted" },
         },
         required: ["item", "delta_qty", "reason"],
@@ -334,7 +339,6 @@ const YES_TOKENS = [
   "add karo",
   "theek hai",
   "thik hai",
-  "karo",
   "confirm",
   "हाँ",
   "हां",
@@ -342,7 +346,6 @@ const YES_TOKENS = [
   "जी हाँ",
   "जी हां",
   "ठीक है",
-  "हो",
   "जोड़ दो",
   "ஆம்",
   "ஆமா",
@@ -405,7 +408,6 @@ const NO_TOKENS = [
   "ନା",
   "ନାହିଁ",
 ].sort((a, b) => b.length - a.length);
-const TOKEN_BOUNDARY_RE = /[\s,.!।;\-]/;
 const WRITE_TOOLS: Record<string, true> = {
   add_credit_entry: true,
   record_payment: true,
@@ -435,27 +437,39 @@ export function isPlausiblePersonName(value: string): boolean {
   return true;
 }
 
-let pending: PendingConfirmation | null = null;
-let stickyLanguage: string | null = null;
+interface SessionState {
+  pending: PendingConfirmation | null;
+  stickyLanguage: string | null;
+  touchedAt: number;
+}
+const sessions = new Map<string, SessionState>();
 const recentWrites = new Map<string, IdempotencyEntry>();
 
-function startsWithToken(normalized: string, tokens: readonly string[]): boolean {
-  for (const token of tokens) {
-    if (!normalized.startsWith(token)) continue;
-    const next = normalized.charAt(token.length);
-    if (next === "" || TOKEN_BOUNDARY_RE.test(next)) return true;
-  }
-  return false;
+function paddedReply(text: string): string {
+  return ` ${text.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim()} `;
+}
+
+function containsToken(padded: string, tokens: readonly string[]): boolean {
+  return tokens.some((token) => padded.includes(` ${token} `));
+}
+
+export function classifyConfirmation(text: string): "yes" | "no" | "ambiguous" | null {
+  const padded = paddedReply(text);
+  if (padded.trim() === "") return null;
+  const yes = containsToken(padded, YES_TOKENS);
+  const no = containsToken(padded, NO_TOKENS);
+  if (yes && no) return "ambiguous";
+  if (yes) return "yes";
+  if (no) return "no";
+  return null;
 }
 
 function isConfirmYes(text: string): boolean {
-  const normalized = text.trim().replace(/^[^\p{L}\p{N}]+/u, "").toLowerCase();
-  return startsWithToken(normalized, YES_TOKENS);
+  return classifyConfirmation(text) === "yes";
 }
 
 function isConfirmNo(text: string): boolean {
-  const normalized = text.trim().replace(/^[^\p{L}\p{N}]+/u, "").toLowerCase();
-  return startsWithToken(normalized, NO_TOKENS);
+  return classifyConfirmation(text) === "no";
 }
 
 async function sarvamFetch(apiKey: string, path: string, init: RequestInit): Promise<unknown> {
@@ -471,7 +485,12 @@ async function sarvamFetch(apiKey: string, path: string, init: RequestInit): Pro
 }
 
 function rupees(paise: number): string {
-  return "₹" + Math.round(paise / 100).toLocaleString("en-IN");
+  const rounded = Math.round(paise);
+  const sign = rounded < 0 ? "-" : "";
+  const abs = Math.abs(rounded);
+  const whole = Math.floor(abs / 100).toLocaleString("en-IN");
+  const cents = abs % 100;
+  return `₹${sign}${whole}${cents === 0 ? "" : "." + String(cents).padStart(2, "0")}`;
 }
 
 function asString(value: unknown, field: string): string {
@@ -577,16 +596,32 @@ function isValidCustomerName(db: DatabaseSync, name: string): boolean {
   return isPlausiblePersonName(name) && !nameMentionsCatalogItem(db, name);
 }
 
-function mapToolError(message: string): string | null {
+function mapToolError(db: DatabaseSync, message: string): string | null {
   if (message.startsWith("unknown_product:")) {
     const name = message.slice("unknown_product:".length);
-    if (name !== "") return `${name} is not in your catalog. First add stock, for example: add 10 ${name} at 50 rupees each.`;
+    if (name !== "") {
+      const suggestion = suggestCatalogItem(db, name);
+      if (suggestion !== null) {
+        return `${name} is not in your catalog. Did you mean ${suggestion}? If it is a new product, first add stock, for example: add 10 ${name} at 50 rupees each.`;
+      }
+      return `${name} is not in your catalog. First add stock, for example: add 10 ${name} at 50 rupees each.`;
+    }
+  }
+  if (message.startsWith("unit_mismatch:")) {
+    const parts = message.slice("unit_mismatch:".length).split(":");
+    const name = parts[0];
+    const itemUnit = parts[1];
+    const spokenUnit = parts.slice(2).join(":");
+    if (name !== undefined && name !== "" && itemUnit !== undefined && itemUnit !== "") {
+      return `${name} is measured in ${itemUnit}, not ${spokenUnit === "" ? "that unit" : spokenUnit}. Please say the quantity in ${itemUnit}.`;
+    }
   }
   const insufficient = splitStockError("insufficient_stock:", message);
   if (insufficient !== null) return `Not enough ${insufficient.name} in stock. Only ${insufficient.avail} ${insufficient.unit} left.`;
   const negative = splitStockError("negative_stock:", message);
   if (negative !== null) return `That would make ${negative.name} stock negative. ${negative.avail} ${negative.unit} left.`;
   if (message === "price_missing") return "I did not hear the price. Please say it again with the amount.";
+  if (message === "customer_required") return "For udhaar I need the customer's name. For a fully paid walk-in cash sale, say that the full amount was paid in cash.";
   if (message === "no_entry") return "There is no entry to correct.";
   if (message === "bad_customer") return "I did not catch the customer name. Please say it again with the customer's name.";
   if (message === "no_stock_change") return "No stock change. To change a price, say the new price.";
@@ -595,8 +630,8 @@ function mapToolError(message: string): string | null {
 }
 
 function runAddCreditEntry(db: DatabaseSync, args: Record<string, unknown>, transcript: string): string {
-  const customer = asString(args.customer, "customer");
-  if (!isValidCustomerName(db, customer)) throw new Error("bad_customer");
+  const customer = asOptionalString(args.customer, "customer");
+  if (customer !== undefined && !isValidCustomerName(db, customer)) throw new Error("bad_customer");
   const items = asItems(args.items);
   let totalPaise = asOptionalPaise(args.total_paise, "total_paise") ?? 0;
   if (totalPaise === 0) {
@@ -606,11 +641,19 @@ function runAddCreditEntry(db: DatabaseSync, args: Record<string, unknown>, tran
   if (totalPaise <= 0) throw new Error("price_missing");
   const paidPaise = asOptionalPaise(args.paid_paise, "paid_paise") ?? 0;
   if (paidPaise > totalPaise) throw new Error("paid_paise exceeds total_paise");
-  const result = addCreditEntry(db, { customer, items, totalPaise, paidPaise, rawUtterance: transcript });
+  if (customer === undefined && paidPaise < totalPaise) throw new Error("customer_required");
+  const result = addCreditEntry(db, {
+    ...(customer !== undefined ? { customer } : {}),
+    items,
+    totalPaise,
+    paidPaise,
+    rawUtterance: transcript,
+  });
   if (result.totalPaise - result.paidPaise > 0) {
     const cash = result.paidPaise > 0 ? ` (${rupees(result.paidPaise)} cash paid)` : "";
     return `${result.customer}'s khata: ${rupees(result.totalPaise)} added${cash}. Total pending ${rupees(result.balancePaise)}.`;
   }
+  if (result.customer === "") return `${rupees(result.totalPaise)} cash received. No udhaar.`;
   return `${rupees(result.totalPaise)} cash received from ${result.customer}. No udhaar.`;
 }
 
@@ -643,7 +686,8 @@ function runCorrectLastEntry(db: DatabaseSync, args: Record<string, unknown>, tr
     return `${result.customer}'s payment corrected to ${rupees(result.totalPaise)}. Total pending ${rupees(result.balancePaise)}.`;
   }
   const cash = result.paidPaise > 0 ? `, ${rupees(result.paidPaise)} cash` : "";
-  return `${result.customer}'s entry corrected: ${rupees(result.totalPaise)} added${cash}. Total pending ${rupees(result.balancePaise)}.`;
+  const who = result.customer === "" ? "Cash sale" : `${result.customer}'s entry`;
+  return `${who} corrected: ${rupees(result.totalPaise)} added${cash}. Total pending ${rupees(result.balancePaise)}.`;
 }
 
 function runGetUdhaar(db: DatabaseSync, args: Record<string, unknown>): string {
@@ -746,7 +790,8 @@ function runRecordStockIn(db: DatabaseSync, args: Record<string, unknown>, trans
   const unit = asString(args.unit, "unit");
   const unitPricePaise = asOptionalPaise(args.unit_price_paise, "unit_price_paise") ?? null;
   const result = recordStockIn(db, { item, qty, unit, unitPricePaise, rawUtterance: transcript });
-  return `${result.name}: ${qty} ${result.unit} added. Now ${result.qty} ${result.unit} in stock at ${rupees(result.pricePaise)}.`;
+  const added = convertQty(qty, unit, result.unit) ?? qty;
+  return `${result.name}: ${added} ${result.unit} added. Now ${result.qty} ${result.unit} in stock at ${rupees(result.pricePaise)}.`;
 }
 
 function runAdjustStock(db: DatabaseSync, args: Record<string, unknown>): string {
@@ -754,7 +799,8 @@ function runAdjustStock(db: DatabaseSync, args: Record<string, unknown>): string
   const deltaQty = asNumber(args.delta_qty, "delta_qty");
   if (deltaQty === 0) throw new Error("no_stock_change");
   const reason = asString(args.reason, "reason");
-  const result = adjustStock(db, item, deltaQty, reason);
+  const unit = asOptionalString(args.unit, "unit");
+  const result = adjustStock(db, item, deltaQty, reason, unit);
   return `${result.name} stock adjusted to ${result.qty} ${result.unit}.`;
 }
 
@@ -777,41 +823,46 @@ function runGetDailySummary(db: DatabaseSync): string {
   return `Today: ${result.entries} entries, ${rupees(result.udhaarPaise)} on udhaar, ${rupees(result.cashPaise)} cash received.`;
 }
 
-function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript: string): string {
+interface ToolOutcome {
+  text: string;
+  ok: boolean;
+}
+
+function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript: string): ToolOutcome {
   try {
     const args = parseArgs(rawArgs);
     switch (rawName) {
       case "add_credit_entry":
-        return runAddCreditEntry(db, args, transcript);
+        return { text: runAddCreditEntry(db, args, transcript), ok: true };
       case "record_payment":
-        return runRecordPayment(db, args, transcript);
+        return { text: runRecordPayment(db, args, transcript), ok: true };
       case "correct_last_entry":
-        return runCorrectLastEntry(db, args, transcript);
+        return { text: runCorrectLastEntry(db, args, transcript), ok: true };
       case "get_udhaar":
-        return runGetUdhaar(db, args);
+        return { text: runGetUdhaar(db, args), ok: true };
       case "get_customer_ledger":
-        return runGetCustomerLedger(db, args);
+        return { text: runGetCustomerLedger(db, args), ok: true };
       case "get_stock":
-        return runGetStock(db, args);
+        return { text: runGetStock(db, args), ok: true };
       case "record_stock_in":
-        return runRecordStockIn(db, args, transcript);
+        return { text: runRecordStockIn(db, args, transcript), ok: true };
       case "adjust_stock":
-        return runAdjustStock(db, args);
+        return { text: runAdjustStock(db, args), ok: true };
       case "set_item_price":
-        return runSetItemPrice(db, args);
+        return { text: runSetItemPrice(db, args), ok: true };
       case "clear_stock":
-        return runClearStock(db, args);
+        return { text: runClearStock(db, args), ok: true };
       case "get_daily_summary":
-        return runGetDailySummary(db);
+        return { text: runGetDailySummary(db), ok: true };
       default:
-        return FALLBACK_CONFIRMATION;
+        return { text: FALLBACK_CONFIRMATION, ok: false };
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const mapped = mapToolError(message);
-    if (mapped !== null) return mapped;
+    const mapped = mapToolError(db, message);
+    if (mapped !== null) return { text: mapped, ok: false };
     console.error("tool_failed", rawName, message, rawArgs);
-    return FALLBACK_CONFIRMATION;
+    return { text: FALLBACK_CONFIRMATION, ok: false };
   }
 }
 
@@ -819,7 +870,8 @@ function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): s
   if (toolName !== "add_credit_entry" && toolName !== "record_payment") return null;
   try {
     const args = parseArgs(rawArgs);
-    const customer = asString(args.customer, "customer");
+    const customer = asOptionalString(args.customer, "customer");
+    if (customer === undefined) return null;
     if (!isValidCustomerName(db, customer)) return null;
     if (toolName === "add_credit_entry") {
       const items = asItems(args.items);
@@ -990,14 +1042,16 @@ function executeTool(db: DatabaseSync, name: string, rawArgs: string, transcript
       if (now - cached.at < IDEMPOTENCY_WINDOW_MS) return { confirmation: cached.confirmation, duplicate: true };
       recentWrites.delete(key);
     }
-    const confirmation = runTool(db, name, rawArgs, transcript);
-    if (confirmation !== FALLBACK_CONFIRMATION) {
-      recentWrites.set(key, { at: now, confirmation });
+    const outcome = runTool(db, name, rawArgs, transcript);
+    // Cache only writes that actually changed the ledger, so a refusal
+    // ("not enough stock") can be retried right after the shopkeeper fixes it.
+    if (outcome.ok && outcome.text !== FALLBACK_CONFIRMATION) {
+      recentWrites.set(key, { at: now, confirmation: outcome.text });
       pruneWrites(now);
     }
-    return { confirmation, duplicate: false };
+    return { confirmation: outcome.text, duplicate: false };
   }
-  return { confirmation: runTool(db, name, rawArgs, transcript), duplicate: false };
+  return { confirmation: runTool(db, name, rawArgs, transcript).text, duplicate: false };
 }
 
 export async function handleUtterance(
@@ -1005,7 +1059,21 @@ export async function handleUtterance(
   apiKey: string,
   audio: Buffer,
   requestedLanguage?: string | null,
+  sessionId = "default",
 ): Promise<VoiceResult> {
+  const now = Date.now();
+  let session = sessions.get(sessionId);
+  if (session === undefined) {
+    session = { pending: null, stickyLanguage: null, touchedAt: now };
+    sessions.set(sessionId, session);
+  }
+  session.touchedAt = now;
+  if (sessions.size > 500) {
+    for (const [key, entry] of sessions) {
+      if (now - entry.touchedAt > 60 * 60_000) sessions.delete(key);
+    }
+  }
+
   const sttStart = performance.now();
   const form = new FormData();
   form.append("file", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "utterance.wav");
@@ -1015,20 +1083,20 @@ export async function handleUtterance(
   const sttMs = Math.round(performance.now() - sttStart);
   const languageCode = stt.language_code ?? null;
   const transcript = stt.transcript.trim();
-  let responseLanguage = resolveResponseLanguage(transcript, languageCode, requestedLanguage ?? null, stickyLanguage);
+  let responseLanguage = resolveResponseLanguage(transcript, languageCode, requestedLanguage ?? null, session.stickyLanguage);
   // A short confirmation can come back in the wrong script; answer it in the
   // language the confirmation prompt was spoken in.
-  const pendingActive = pending !== null && Date.now() - pending.createdAt < PENDING_WINDOW_MS;
+  const pendingActive = session.pending !== null && Date.now() - session.pending.createdAt < PENDING_WINDOW_MS;
   if (
     pendingActive &&
     (requestedLanguage ?? null) === null &&
-    stickyLanguage !== null &&
-    isResponseLanguage(stickyLanguage) &&
-    (isConfirmYes(transcript) || isConfirmNo(transcript))
+    session.stickyLanguage !== null &&
+    isResponseLanguage(session.stickyLanguage) &&
+    classifyConfirmation(transcript) !== null
   ) {
-    responseLanguage = stickyLanguage;
+    responseLanguage = session.stickyLanguage;
   }
-  if (transcript !== "") stickyLanguage = responseLanguage;
+  if (transcript !== "") session.stickyLanguage = responseLanguage;
 
   let confirmation = FALLBACK_CONFIRMATION;
   let tool: ToolMeta | null = null;
@@ -1046,23 +1114,28 @@ export async function handleUtterance(
   };
 
   if (transcript !== "") {
-    if (pending !== null && Date.now() - pending.createdAt >= PENDING_WINDOW_MS) pending = null;
+    if (session.pending !== null && Date.now() - session.pending.createdAt >= PENDING_WINDOW_MS) session.pending = null;
 
     let handled = false;
 
-    if (pending !== null) {
-      if (isConfirmYes(transcript)) {
-        const confirmed = pending;
-        pending = null;
+    if (session.pending !== null) {
+      const answer = classifyConfirmation(transcript);
+      if (answer === "yes") {
+        const confirmed = session.pending;
+        session.pending = null;
         tool = { name: confirmed.name, arguments: confirmed.rawArgs };
         confirmation = execute(confirmed.name, confirmed.rawArgs);
         handled = true;
-      } else if (isConfirmNo(transcript)) {
-        pending = null;
+      } else if (answer === "no") {
+        session.pending = null;
         confirmation = "Cancelled.";
         handled = true;
+      } else if (answer === "ambiguous") {
+        // Keep the pending action; ask again instead of guessing.
+        confirmation = "I heard both yes and no. Please say yes to confirm or no to cancel.";
+        handled = true;
       } else {
-        pending = null;
+        session.pending = null;
       }
     }
 
@@ -1072,7 +1145,7 @@ export async function handleUtterance(
       if (route.intent === "summary") {
         tool = { name: "get_daily_summary", arguments: "{}" };
         const dbStart = performance.now();
-        confirmation = runTool(db, "get_daily_summary", "{}", transcript);
+        confirmation = runTool(db, "get_daily_summary", "{}", transcript).text;
         dbMs = Math.round(performance.now() - dbStart);
       } else if (route.intent !== "chatter") {
         const chatStart = performance.now();
@@ -1084,7 +1157,7 @@ export async function handleUtterance(
           const itemsText = recent.items === "" ? "none" : recent.items;
           messages.push({
             role: "system",
-            content: `Most recent entry: customer ${recent.customer ?? "none"}, kind ${recent.kind}, amount ${rupees(recent.amountPaise)}, items ${itemsText}. If the utterance refers to the previous bill (for example "in that", "isme", "usme", or "also add") and does not name a customer, use this recent customer. If more items are added to that bill, call add_credit_entry with the recent customer and only the new items; call correct_last_entry only when the earlier entry was wrong. Never put a whole utterance or a sentence into customer; it must be a person's name.`,
+            content: `Most recent entry: customer ${recent.customer ?? "none"}, kind ${recent.kind}, amount ${rupees(recent.amountPaise)}, items ${itemsText}. If the utterance refers to the previous bill (for example "in that", "isme", "usme", or "also add") and does not name a customer, use this recent customer. If more items are added to that bill, call add_credit_entry with the recent customer and only the new items; call correct_last_entry only when the earlier entry was wrong. Do not reuse the recent customer for a walk-in cash sale or for an unrelated new sale; omit customer when the speaker only says cash and no customer name. Never put a whole utterance or a sentence into customer; it must be a person's name.`,
           });
         }
         messages.push({ role: "user", content: transcript });
@@ -1111,13 +1184,13 @@ export async function handleUtterance(
             if (stockCount === 0) {
               confirmation = "Stock is already empty.";
             } else {
-              pending = { kind: "clear_stock", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
+              session.pending = { kind: "clear_stock", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
               confirmation = `This will set all ${stockCount} items in stock to 0. Say yes to clear or no to cancel.`;
             }
           } else {
             const newCustomer = newCustomerName(db, call.function.name, call.function.arguments);
             if (newCustomer !== null) {
-              pending = { kind: "new_customer", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
+              session.pending = { kind: "new_customer", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
               confirmation = `${newCustomer} is a new customer. Say yes to add them, or no to cancel.`;
             } else {
               confirmation = execute(call.function.name, call.function.arguments);
