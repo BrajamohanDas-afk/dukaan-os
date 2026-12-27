@@ -1059,14 +1059,6 @@ function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript:
   }
 }
 
-const CURRENCY_ANSWER_WORDS = new Set(["rupaye", "rupay", "rupee", "rupees", "rs", "inr", "रुपये", "रुपये", "रुपय"]);
-const NUMBER_ANSWER_WORDS: Record<string, number> = {
-  pachaas: 50,
-  pachas: 50,
-  fifty: 50,
-  "पचास": 50,
-};
-
 function withArgUpdate(rawArgs: string, patch: Record<string, unknown>): string {
   try {
     return JSON.stringify({ ...parseArgs(rawArgs), ...patch });
@@ -1075,16 +1067,44 @@ function withArgUpdate(rawArgs: string, patch: Record<string, unknown>): string 
   }
 }
 
-function parseRupeeAnswer(text: string): number | null {
-  const words = replyWords(text).filter((word) => !CURRENCY_ANSWER_WORDS.has(word));
-  if (words.length !== 1) return null;
-  const word = words[0]!;
-  if (/^\d+(?:\.\d{1,2})?$/.test(word)) {
-    const value = Number(word);
-    return Number.isFinite(value) && value > 0 ? value : null;
+function parsePlainAmountAnswer(text: string): number | null {
+  const trimmed = text.trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+type PaidFollowUp =
+  | { kind: "amount"; rupees: number }
+  | { kind: "new_command" }
+  | { kind: "unclear" };
+
+function parsePaidFollowUp(calls: PendingToolCall[]): PaidFollowUp {
+  if (calls.length === 0) return { kind: "unclear" };
+  if (calls.length === 1 && calls[0]!.name === "correct_last_entry") {
+    let args: Record<string, unknown>;
+    try {
+      args = parseArgs(calls[0]!.arguments);
+    } catch {
+      return { kind: "unclear" };
+    }
+    if (
+      Object.hasOwn(args, "new_items") ||
+      Object.hasOwn(args, "remove_items") ||
+      Object.hasOwn(args, "new_total_rupees") ||
+      Object.hasOwn(args, "new_total_paise")
+    ) {
+      return { kind: "new_command" };
+    }
+    const raw = args.new_paid_rupees ?? args.new_amount_rupees;
+    if (raw === undefined || raw === null) return { kind: "unclear" };
+    try {
+      return { kind: "amount", rupees: asRupees(raw, "new_paid_rupees") / 100 };
+    } catch {
+      return { kind: "unclear" };
+    }
   }
-  const mapped = NUMBER_ANSWER_WORDS[word];
-  return mapped !== undefined && mapped > 0 ? mapped : null;
+  return { kind: "new_command" };
 }
 
 function extractShortNewCustomerName(text: string): string | null {
@@ -1143,14 +1163,36 @@ function similarNameKey(a: string, b: string): boolean {
   return editDistanceAtMostOne(a, b);
 }
 
-function resolveCustomerChoice(
-  pending: PendingConfirmation,
-  transcript: string,
-): { name: string; isNew: boolean } | null {
+const CUSTOMER_CHOICE_FILLERS = new Set(["ka", "ki", "ke", "ko", "wala", "wali", "wale", "vala", "vali", "vale"]);
+
+function originalChoiceCustomer(pending: PendingConfirmation): string | null {
+  try {
+    const args = parseArgs(pending.rawArgs);
+    return typeof args.customer === "string" && args.customer.trim() !== "" ? args.customer.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function sameCustomerWords(a: string, b: string): boolean {
+  const aKeys = nameWordKeys(a);
+  const bKeys = nameWordKeys(b);
+  return aKeys.length > 0 && aKeys.length === bKeys.length && aKeys.every((key, index) => key === bKeys[index]);
+}
+
+type CustomerChoiceResult =
+  | { kind: "choose"; name: string }
+  | { kind: "new"; name: string }
+  | { kind: "repeat" }
+  | { kind: "none" };
+
+function resolveCustomerChoice(pending: PendingConfirmation, transcript: string): CustomerChoiceResult {
   const newName = extractShortNewCustomerName(transcript);
-  if (newName !== null) return { name: newName, isNew: true };
-  const answerKeys = nameWordKeys(transcript);
-  if (answerKeys.length === 0) return null;
+  if (newName !== null) return { kind: "new", name: newName };
+  const original = originalChoiceCustomer(pending);
+  if (original !== null && sameCustomerWords(transcript, original)) return { kind: "repeat" };
+  const answerKeys = nameWordKeys(transcript).filter((key) => !CUSTOMER_CHOICE_FILLERS.has(key));
+  if (answerKeys.length === 0) return { kind: "none" };
   const matches = (pending.candidates ?? []).filter((candidate) => {
     const candidateKeys = nameWordKeys(candidate);
     return (
@@ -1158,8 +1200,20 @@ function resolveCustomerChoice(
       answerKeys.every((key) => candidateKeys.some((candidateKey) => similarNameKey(key, candidateKey)))
     );
   });
-  if (matches.length === 1) return { name: matches[0]!, isNew: false };
-  return null;
+  if (matches.length === 1) return { kind: "choose", name: matches[0]! };
+  return { kind: "none" };
+}
+
+function customerChoiceQuestion(pending: PendingConfirmation): string {
+  const candidates = pending.candidates ?? [];
+  if (candidates.length > 1) {
+    return `There is more than one customer: ${candidates.join(", ")}. Please say the full name.`;
+  }
+  if (candidates.length === 1) {
+    const original = originalChoiceCustomer(pending) ?? "a new customer";
+    return `I found a similar customer, ${candidates[0]}. Say the full name ${candidates[0]} to use that khata, or say new customer ${original} to add a new customer.`;
+  }
+  return "Please say the customer's full name.";
 }
 
 function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): string | null {
@@ -1188,6 +1242,47 @@ function executeTool(db: DatabaseSync, name: string, rawArgs: string, transcript
   const wrote = outcome.ok && outcome.text !== FALLBACK_CONFIRMATION && Object.hasOwn(WRITE_TOOLS, name);
   return { confirmation: outcome.text, wrote, ...(outcome.pending !== undefined ? { pending: outcome.pending } : {}) };
 }
+async function askChatToolCalls(
+  db: DatabaseSync,
+  apiKey: string,
+  transcript: string,
+): Promise<{ calls: PendingToolCall[]; ms: number }> {
+  const chatStart = performance.now();
+  const messages: { role: string; content: string }[] = [{ role: "system", content: SYSTEM_PROMPT }];
+  const recent = lastEntryContext(db);
+  if (recent !== null) {
+    const itemsText = recent.items === "" ? "none" : recent.items;
+    messages.push({
+      role: "system",
+      content: `Most recent entry: customer ${recent.customer ?? "none"}, kind ${recent.kind}, amount ${rupees(recent.amountPaise)}, items ${itemsText}. If the utterance refers to the previous bill (for example "in that", "isme", "usme", or "also add") and does not name a customer, use this recent customer. If more items are added to that bill, call add_credit_entry with the recent customer and only the new items; call correct_last_entry only when the earlier entry was wrong. Do not reuse the recent customer for a walk-in cash sale or for an unrelated new sale; omit customer when the speaker only says cash and no customer name. Never put a whole utterance or a sentence into customer; it must be a person's name.`,
+    });
+  }
+  messages.push({ role: "user", content: transcript });
+  const body = JSON.stringify({
+    model: CHAT_MODEL,
+    temperature: 0.2,
+    max_tokens: 400,
+    tool_choice: "auto",
+    tools: TOOLS,
+    messages,
+  });
+  const chat = (await sarvamFetch(
+    apiKey,
+    "/v2/chat/completions",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    },
+    20_000,
+  )) as ChatResponse;
+  const calls = (chat.choices[0]?.message.tool_calls ?? []).map((call) => ({
+    name: call.function.name,
+    arguments: call.function.arguments,
+  }));
+  return { calls, ms: Math.round(performance.now() - chatStart) };
+}
+
 async function processUtterance(
   db: DatabaseSync,
   apiKey: string,
@@ -1387,22 +1482,65 @@ async function processUtterance(
       const pending = session.pending;
       const remaining = pending.remaining ?? [];
       if (pending.kind === "paid_amount") {
-        const amount = parseRupeeAnswer(transcript);
-        if (amount !== null) {
-          const updated = withArgUpdate(pending.rawArgs, { new_paid_rupees: amount });
+        const plainAmount = parsePlainAmountAnswer(transcript);
+        if (plainAmount !== null) {
+          const updated = withArgUpdate(pending.rawArgs, { new_paid_rupees: plainAmount });
           session.pending = null;
           tool = { name: pending.name, arguments: updated };
           confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
           handled = true;
+        } else {
+          const asked = await askChatToolCalls(db, apiKey, transcript);
+          chatMs = asked.ms;
+          const followUp = parsePaidFollowUp(asked.calls);
+          if (followUp.kind === "amount") {
+            const updated = withArgUpdate(pending.rawArgs, { new_paid_rupees: followUp.rupees });
+            session.pending = null;
+            tool = { name: pending.name, arguments: updated };
+            confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
+            handled = true;
+          } else if (followUp.kind === "new_command") {
+            session.pending = null;
+            pendingReplaced = true;
+          } else {
+            confirmation = "I did not understand the amount. How much was paid?";
+            handled = true;
+          }
         }
       } else if (pending.kind === "customer_choice") {
-        const resolved = resolveCustomerChoice(pending, transcript);
-        if (resolved !== null) {
-          const updated = withArgUpdate(pending.rawArgs, { customer: resolved.name });
+        const candidates = pending.candidates ?? [];
+        const customerAnswer = confirmationAttempt(transcript);
+        if (customerAnswer === "no") {
           session.pending = null;
-          tool = { name: pending.name, arguments: updated };
-          confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
+          const parts = ["Cancelled."];
+          if (remaining.length > 0) processToolCalls(remaining, parts, false);
+          confirmation = parts.join(" ");
           handled = true;
+        } else if (customerAnswer === "yes") {
+          if (candidates.length === 1) {
+            const updated = withArgUpdate(pending.rawArgs, { customer: candidates[0]! });
+            session.pending = null;
+            tool = { name: pending.name, arguments: updated };
+            confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
+          } else {
+            confirmation = customerChoiceQuestion(pending);
+          }
+          handled = true;
+        } else if (customerAnswer === "ambiguous" || customerAnswer === "retry") {
+          confirmation = customerChoiceQuestion(pending);
+          handled = true;
+        } else {
+          const resolved = resolveCustomerChoice(pending, transcript);
+          if (resolved.kind === "choose" || resolved.kind === "new") {
+            const updated = withArgUpdate(pending.rawArgs, { customer: resolved.name });
+            session.pending = null;
+            tool = { name: pending.name, arguments: updated };
+            confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
+            handled = true;
+          } else if (resolved.kind === "repeat") {
+            confirmation = customerChoiceQuestion(pending);
+            handled = true;
+          }
         }
       } else {
         const answer = confirmationAttempt(transcript);
@@ -1443,44 +1581,10 @@ async function processUtterance(
         confirmation = runTool(db, "get_daily_summary", "{}", transcript).text;
         dbMs = Math.round(performance.now() - dbStart);
       } else if (!skipChat) {
-        const chatStart = performance.now();
-        const messages: { role: string; content: string }[] = [
-          { role: "system", content: SYSTEM_PROMPT },
-        ];
-        const recent = lastEntryContext(db);
-        if (recent !== null) {
-          const itemsText = recent.items === "" ? "none" : recent.items;
-          messages.push({
-            role: "system",
-            content: `Most recent entry: customer ${recent.customer ?? "none"}, kind ${recent.kind}, amount ${rupees(recent.amountPaise)}, items ${itemsText}. If the utterance refers to the previous bill (for example "in that", "isme", "usme", or "also add") and does not name a customer, use this recent customer. If more items are added to that bill, call add_credit_entry with the recent customer and only the new items; call correct_last_entry only when the earlier entry was wrong. Do not reuse the recent customer for a walk-in cash sale or for an unrelated new sale; omit customer when the speaker only says cash and no customer name. Never put a whole utterance or a sentence into customer; it must be a person's name.`,
-          });
-        }
-        messages.push({ role: "user", content: transcript });
-        const body = JSON.stringify({
-          model: CHAT_MODEL,
-          temperature: 0.2,
-          max_tokens: 400,
-          tool_choice: "auto",
-          tools: TOOLS,
-          messages,
-        });
-        const chat = (await sarvamFetch(
-          apiKey,
-          "/v2/chat/completions",
-          {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body,
-          },
-          20_000,
-        )) as ChatResponse;
-        chatMs = Math.round(performance.now() - chatStart);
-        const calls = (chat.choices[0]?.message.tool_calls ?? []).map((call) => ({
-          name: call.function.name,
-          arguments: call.function.arguments,
-        }));
+        const asked = await askChatToolCalls(db, apiKey, transcript);
+        chatMs = asked.ms;
         const parts: string[] = [];
-        processToolCalls(calls, parts, true);
+        processToolCalls(asked.calls, parts, true);
         if (parts.length > 0) confirmation = parts.join(" ");
       }
     }

@@ -964,7 +964,17 @@ mockTranslateText = null;
 console.log("C6 translated number check ok");
 
 // Item 3: follow-up questions keep the waiting action
-for (const [index, phrase] of ["50", "50 rupaye", "pachaas rupaye"].entries()) {
+const item3PaidCases: { phrase: string; amount: number; viaChat: boolean; field?: "new_paid_rupees" | "new_amount_rupees" }[] = [
+  { phrase: "50", amount: 50, viaChat: false },
+  { phrase: "50 rupaye", amount: 50, viaChat: true, field: "new_paid_rupees" },
+  { phrase: "pachaas rupaye", amount: 50, viaChat: true, field: "new_paid_rupees" },
+  { phrase: "50 diye", amount: 50, viaChat: true, field: "new_paid_rupees" },
+  { phrase: "sirf 50", amount: 50, viaChat: true, field: "new_amount_rupees" },
+  { phrase: "chalis rupaye", amount: 50, viaChat: true, field: "new_paid_rupees" },
+  { phrase: "0", amount: 0, viaChat: false },
+  { phrase: "ஐம்பது ரூபாய்", amount: 50, viaChat: true, field: "new_paid_rupees" },
+];
+for (const [index, item3Case] of item3PaidCases.entries()) {
   const item3PaidDb = openDb(":memory:");
   seedIfEmpty(item3PaidDb);
   addCreditEntry(item3PaidDb, {
@@ -981,16 +991,211 @@ for (const [index, phrase] of ["50", "50 rupaye", "pachaas rupaye"].entries()) {
   const item3PaidSession = `i3-paid-${index}`;
   let item3Reply = await handleUtterance(item3PaidDb, "test-key", Buffer.from("fake-audio"), null, item3PaidSession);
   assert.ok(item3Reply.confirmation.includes("How much was paid?"), `item3 paid question: ${item3Reply.confirmation}`);
-  configureMock(phrase, "chatter", null);
+  if (item3Case.viaChat) {
+    configureMock(item3Case.phrase, "correct", {
+      name: "correct_last_entry",
+      arguments: JSON.stringify({ [item3Case.field ?? "new_paid_rupees"]: item3Case.amount }),
+    });
+  } else {
+    configureMock(item3Case.phrase, "chatter", null);
+  }
   item3Reply = await handleUtterance(item3PaidDb, "test-key", Buffer.from("fake-audio"), null, item3PaidSession);
   const item3Latest = item3PaidDb
     .prepare("SELECT amount_paise, paid_paise FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1")
     .get() as unknown as { amount_paise: number; paid_paise: number };
-  assert.equal(item3Latest.amount_paise, 5500);
-  assert.equal(item3Latest.paid_paise, 5000);
-  assert.equal(getUdhaarFor(item3PaidDb, ["Ramesh"]).rows[0]?.balancePaise, 500);
+  assert.equal(item3Latest.amount_paise, 5500, `item3 total for ${item3Case.phrase}`);
+  assert.equal(item3Latest.paid_paise, item3Case.amount * 100, `item3 paid for ${item3Case.phrase}`);
+  assert.equal(
+    getUdhaarFor(item3PaidDb, ["Ramesh"]).rows[0]?.balancePaise,
+    5500 - item3Case.amount * 100,
+    `item3 balance for ${item3Case.phrase}`,
+  );
   item3PaidDb.close();
 }
+
+// Paid follow-up: unresolved answer asks again and keeps waiting; a full new command replaces it
+{
+  const item1AskDb = openDb(":memory:");
+  seedIfEmpty(item1AskDb);
+  addCreditEntry(item1AskDb, {
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    totalPaise: 11000,
+    paidPaise: 8000,
+    rawUtterance: "2 kg rice 110, 80 paid",
+  });
+  configureMock("Ramesh ka rice 1 kg kar do", "correct", {
+    name: "correct_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+  });
+  let item1Reply = await handleUtterance(item1AskDb, "test-key", Buffer.from("fake-audio"), null, "i1-ask");
+  assert.ok(item1Reply.confirmation.includes("How much was paid?"), item1Reply.confirmation);
+  configureMock("kuch bhi nahi", "chatter", null);
+  item1Reply = await handleUtterance(item1AskDb, "test-key", Buffer.from("fake-audio"), null, "i1-ask");
+  assert.ok(item1Reply.confirmation.includes("How much was paid?"), `item1 re-ask: ${item1Reply.confirmation}`);
+  const item1Before = item1AskDb
+    .prepare("SELECT amount_paise FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1")
+    .get() as unknown as { amount_paise: number };
+  assert.equal(item1Before.amount_paise, 11000);
+  configureMock("50", "chatter", null);
+  item1Reply = await handleUtterance(item1AskDb, "test-key", Buffer.from("fake-audio"), null, "i1-ask");
+  const item1AfterAsk = item1AskDb
+    .prepare("SELECT amount_paise, paid_paise FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1")
+    .get() as unknown as { amount_paise: number; paid_paise: number };
+  assert.equal(item1AfterAsk.amount_paise, 5500);
+  assert.equal(item1AfterAsk.paid_paise, 5000);
+
+  addCreditEntry(item1AskDb, {
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    totalPaise: 11000,
+    paidPaise: 8000,
+    rawUtterance: "2 kg rice 110, 80 paid again",
+  });
+  configureMock("Ramesh ka rice 1 kg kar do", "correct", {
+    name: "correct_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+  });
+  item1Reply = await handleUtterance(item1AskDb, "test-key", Buffer.from("fake-audio"), null, "i1-replace");
+  assert.ok(item1Reply.confirmation.includes("How much was paid?"), item1Reply.confirmation);
+  configureMock("Ramesh ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Ramesh",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  item1Reply = await handleUtterance(item1AskDb, "test-key", Buffer.from("fake-audio"), null, "i1-replace");
+  assert.ok(item1Reply.confirmation.includes("Ramesh's khata"), item1Reply.confirmation);
+  assert.ok(item1Reply.confirmation.includes("previous waiting request was not saved"), item1Reply.confirmation);
+  item1AskDb.close();
+}
+console.log("paid follow-up cases ok");
+
+// Item 2: customer-choice answers, yes/no, repeat, and selection wording
+{
+  const i2Db = openDb(":memory:");
+  seedIfEmpty(i2Db);
+  addCreditEntry(i2Db, { customer: "Vijaya", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+  const vijaySale = {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Vijay",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  };
+  configureMock("Vijay ko 1 kg sugar udhaar", "credit", vijaySale);
+  let i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-repeat");
+  assert.ok(i2Reply.confirmation.includes("similar customer, Vijaya"), i2Reply.confirmation);
+  configureMock("Vijay", "chatter", null);
+  i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-repeat");
+  assert.ok(i2Reply.confirmation.includes("similar customer, Vijaya"), `repeat reply: ${i2Reply.confirmation}`);
+  assert.equal(getUdhaarFor(i2Db, ["Vijaya"]).rows[0]?.balancePaise, 10000);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 15);
+  configureMock("Vijaya wala", "chatter", null);
+  i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-repeat");
+  assert.ok(i2Reply.confirmation.includes("Vijaya's khata"), `wala reply: ${i2Reply.confirmation}`);
+  assert.equal(getUdhaarFor(i2Db, ["Vijaya"]).rows[0]?.balancePaise, 14500);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 14);
+  i2Db.close();
+}
+{
+  const i2Db = openDb(":memory:");
+  seedIfEmpty(i2Db);
+  addCreditEntry(i2Db, { customer: "Vijaya", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+  configureMock("Vijay ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Vijay",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-yes-one");
+  configureMock("haan", "chatter", null);
+  const i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-yes-one");
+  assert.ok(i2Reply.confirmation.includes("Vijaya's khata"), i2Reply.confirmation);
+  assert.equal(getUdhaarFor(i2Db, ["Vijaya"]).rows[0]?.balancePaise, 14500);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 14);
+  i2Db.close();
+}
+{
+  const i2Db = openDb(":memory:");
+  seedIfEmpty(i2Db);
+  addCreditEntry(i2Db, { customer: "Vijaya", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+  configureMock("Vijay ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Vijay",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-no-one");
+  configureMock("nahi", "chatter", null);
+  const i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-no-one");
+  assert.ok(i2Reply.confirmation.includes("Cancelled."), i2Reply.confirmation);
+  assert.equal(getUdhaarFor(i2Db, ["Vijaya"]).rows[0]?.balancePaise, 10000);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 15);
+  i2Db.close();
+}
+{
+  const i2Db = openDb(":memory:");
+  seedIfEmpty(i2Db);
+  addCreditEntry(i2Db, { customer: "Anil Kumar", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  addCreditEntry(i2Db, { customer: "Anil Verma", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("Anil ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Anil",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  let i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-many-yes");
+  assert.ok(i2Reply.confirmation.includes("more than one customer"), i2Reply.confirmation);
+  configureMock("haan", "chatter", null);
+  i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-many-yes");
+  assert.ok(i2Reply.confirmation.includes("more than one customer"), `many haan reply: ${i2Reply.confirmation}`);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 15);
+  configureMock("Anil Verma ka", "chatter", null);
+  i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-many-yes");
+  assert.ok(i2Reply.confirmation.includes("Anil Verma's khata"), i2Reply.confirmation);
+  assert.equal(getUdhaarFor(i2Db, ["Anil Verma"]).rows[0]?.balancePaise, 4500);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 14);
+  i2Db.close();
+}
+{
+  const i2Db = openDb(":memory:");
+  seedIfEmpty(i2Db);
+  addCreditEntry(i2Db, { customer: "Anil Kumar", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  addCreditEntry(i2Db, { customer: "Anil Verma", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("Anil ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Anil",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-many-no");
+  configureMock("nahi", "chatter", null);
+  const i2Reply = await handleUtterance(i2Db, "test-key", Buffer.from("fake-audio"), null, "i2-many-no");
+  assert.ok(i2Reply.confirmation.includes("Cancelled."), i2Reply.confirmation);
+  assert.equal(getUdhaarFor(i2Db, ["Anil Verma"]).rows[0]?.balancePaise, 0);
+  assert.equal(getUdhaarFor(i2Db, ["Anil Kumar"]).rows[0]?.balancePaise, 0);
+  assert.equal(getStock(i2Db, "Sugar")[0]?.qty, 15);
+  i2Db.close();
+}
+console.log("customer choice follow-ups ok");
 
 for (const [index, answer] of ["Anil Verma", "Verma", "अनिल वर्मा"].entries()) {
   const item3AnilDb = openDb(":memory:");
