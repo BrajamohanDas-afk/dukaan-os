@@ -6,6 +6,7 @@ import {
   clearStock,
   convertQty,
   correctLastEntry,
+  customerKey,
   findCustomerByName,
   findItemStock,
   getCustomerLedger,
@@ -309,16 +310,22 @@ export interface VoiceResult {
   timings: { stt_ms: number; chat_ms: number; db_ms: number; tts_ms: number };
 }
 
+type ToolPending =
+  | { kind: "paid_amount" }
+  | { kind: "customer_choice"; candidates: string[] };
+
 interface PendingConfirmation {
-  kind: "new_customer" | "clear_stock" | "price_change";
+  kind: "new_customer" | "clear_stock" | "price_change" | "customer_choice" | "paid_amount";
   name: string;
   rawArgs: string;
   createdAt: number;
+  candidates?: string[];
 }
 
 interface WriteOutcome {
   confirmation: string;
   wrote: boolean;
+  pending?: ToolPending;
 }
 
 interface CachedUtterance {
@@ -799,7 +806,7 @@ function runRecordPayment(db: DatabaseSync, args: Record<string, unknown>, trans
   const customer = asString(args.customer, "customer");
   if (!isValidCustomerName(db, customer)) throw new Error("bad_customer");
   const amountPaise = asRupees(args.amount_rupees, "amount_rupees");
-  const result = recordPayment(db, customer, amountPaise, transcript);
+  const result = recordPayment(db, customer, amountPaise, transcript, wantsNewCustomer(transcript));
   if (result.balancePaise <= 0) return `${result.customer} paid ${rupees(result.amountPaise)}. No pending balance.`;
   return `${result.customer} paid ${rupees(result.amountPaise)}. Total pending ${rupees(result.balancePaise)}.`;
 }
@@ -986,6 +993,20 @@ function runGetDailySummary(db: DatabaseSync): string {
 interface ToolOutcome {
   text: string;
   ok: boolean;
+  pending?: ToolPending;
+}
+
+function pendingForToolError(message: string): ToolPending | null {
+  if (message.startsWith("paid_exceeds_total:")) return { kind: "paid_amount" };
+  if (message.startsWith("customer_ambiguous:")) {
+    const candidates = message.slice("customer_ambiguous:".length).split("|").filter((name) => name !== "");
+    return candidates.length > 0 ? { kind: "customer_choice", candidates } : null;
+  }
+  if (message.startsWith("customer_phonetic:")) {
+    const existing = message.slice("customer_phonetic:".length).split("|")[0];
+    return existing !== undefined && existing !== "" ? { kind: "customer_choice", candidates: [existing] } : null;
+  }
+  return null;
 }
 
 function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript: string): ToolOutcome {
@@ -1020,10 +1041,116 @@ function runTool(db: DatabaseSync, rawName: string, rawArgs: string, transcript:
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const mapped = mapToolError(db, message);
-    if (mapped !== null) return { text: mapped, ok: false };
+    if (mapped !== null) {
+      const pending = pendingForToolError(message);
+      return { text: mapped, ok: false, ...(pending !== null ? { pending } : {}) };
+    }
     console.error("tool_failed", rawName, message, rawArgs);
     return { text: FALLBACK_CONFIRMATION, ok: false };
   }
+}
+
+const CURRENCY_ANSWER_WORDS = new Set(["rupaye", "rupay", "rupee", "rupees", "rs", "inr", "रुपये", "रुपये", "रुपय"]);
+const NUMBER_ANSWER_WORDS: Record<string, number> = {
+  pachaas: 50,
+  pachas: 50,
+  fifty: 50,
+  "पचास": 50,
+};
+
+function withArgUpdate(rawArgs: string, patch: Record<string, unknown>): string {
+  try {
+    return JSON.stringify({ ...parseArgs(rawArgs), ...patch });
+  } catch {
+    return JSON.stringify(patch);
+  }
+}
+
+function parseRupeeAnswer(text: string): number | null {
+  const words = replyWords(text).filter((word) => !CURRENCY_ANSWER_WORDS.has(word));
+  if (words.length !== 1) return null;
+  const word = words[0]!;
+  if (/^\d+(?:\.\d{1,2})?$/.test(word)) {
+    const value = Number(word);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  const mapped = NUMBER_ANSWER_WORDS[word];
+  return mapped !== undefined && mapped > 0 ? mapped : null;
+}
+
+function extractShortNewCustomerName(text: string): string | null {
+  const trimmed = text.trim().replace(/[.!?।]+$/u, "");
+  const patterns = [
+    /^(?:please\s+)?new\s+customer(?:\s+name)?[\s:,-]+(.+)$/iu,
+    /^(?:please\s+)?naya\s+(?:customer|grahak)[\s:,-]+(.+)$/iu,
+    /^(?:please\s+)?nayi\s+(?:customer|grahak)[\s:,-]+(.+)$/iu,
+    /^नया\s+(?:customer|कस्टमर|ग्राहक)[\s:,-]+(.+)$/u,
+    /^नई\s+(?:customer|कस्टमर|ग्राहक)[\s:,-]+(.+)$/u,
+  ];
+  for (const pattern of patterns) {
+    const match = trimmed.match(pattern);
+    if (match?.[1] === undefined) continue;
+    const name = match[1].trim();
+    if (isPlausiblePersonName(name)) return name;
+  }
+  return null;
+}
+
+function nameWordKeys(name: string): string[] {
+  return name
+    .trim()
+    .split(/\s+/)
+    .map((part) => customerKey(part))
+    .filter((key) => key !== "");
+}
+
+function editDistanceAtMostOne(a: string, b: string): boolean {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    edits += 1;
+    if (edits > 1) return false;
+    if (a.length > b.length) i += 1;
+    else if (b.length > a.length) j += 1;
+    else {
+      i += 1;
+      j += 1;
+    }
+  }
+  if (i < a.length || j < b.length) edits += 1;
+  return edits <= 1;
+}
+
+function similarNameKey(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length < 4 || b.length < 4) return false;
+  return editDistanceAtMostOne(a, b);
+}
+
+function resolveCustomerChoice(
+  pending: PendingConfirmation,
+  transcript: string,
+): { name: string; isNew: boolean } | null {
+  const newName = extractShortNewCustomerName(transcript);
+  if (newName !== null) return { name: newName, isNew: true };
+  const answerKeys = nameWordKeys(transcript);
+  if (answerKeys.length === 0) return null;
+  const matches = (pending.candidates ?? []).filter((candidate) => {
+    const candidateKeys = nameWordKeys(candidate);
+    return (
+      answerKeys.length <= candidateKeys.length &&
+      answerKeys.every((key) => candidateKeys.some((candidateKey) => similarNameKey(key, candidateKey)))
+    );
+  });
+  if (matches.length === 1) return { name: matches[0]!, isNew: false };
+  return null;
 }
 
 function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): string | null {
@@ -1050,7 +1177,7 @@ function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): s
 function executeTool(db: DatabaseSync, name: string, rawArgs: string, transcript: string): WriteOutcome {
   const outcome = runTool(db, name, rawArgs, transcript);
   const wrote = outcome.ok && outcome.text !== FALLBACK_CONFIRMATION && Object.hasOwn(WRITE_TOOLS, name);
-  return { confirmation: outcome.text, wrote };
+  return { confirmation: outcome.text, wrote, ...(outcome.pending !== undefined ? { pending: outcome.pending } : {}) };
 }
 export async function handleUtterance(
   db: DatabaseSync,
@@ -1136,13 +1263,25 @@ export async function handleUtterance(
   let pendingReplaced = false;
   let chatMs = 0;
   let dbMs = 0;
+  let lastPending: ToolPending | null = null;
 
   const execute = (name: string, rawArgs: string): string => {
     const dbStart = performance.now();
+    lastPending = null;
     const outcome = executeTool(db, name, rawArgs, transcript);
     dbMs = Math.round(performance.now() - dbStart);
     if (outcome.wrote) wroteAny = true;
+    if (outcome.pending !== undefined) lastPending = outcome.pending;
     return outcome.confirmation;
+  };
+
+  const rememberPending = (name: string, rawArgs: string): boolean => {
+    if (lastPending === null) return false;
+    session.pending =
+      lastPending.kind === "paid_amount"
+        ? { kind: "paid_amount", name, rawArgs, createdAt: Date.now() }
+        : { kind: "customer_choice", name, rawArgs, createdAt: Date.now(), candidates: lastPending.candidates };
+    return true;
   };
 
   if (transcript !== "") {
@@ -1151,25 +1290,50 @@ export async function handleUtterance(
     let handled = false;
 
     if (session.pending !== null) {
-      const answer = confirmationAttempt(transcript);
-      if (answer === "yes") {
-        const confirmed = session.pending;
-        session.pending = null;
-        tool = { name: confirmed.name, arguments: confirmed.rawArgs };
-        confirmation = execute(confirmed.name, confirmed.rawArgs);
-        handled = true;
-      } else if (answer === "no") {
-        session.pending = null;
-        confirmation = "Cancelled.";
-        handled = true;
-      } else if (answer === "ambiguous" || answer === "retry") {
-        // Keep the pending action; ask again instead of guessing.
-        confirmation =
-          answer === "ambiguous"
-            ? "I heard both yes and no. Please say yes to confirm or no to cancel."
-            : "Please say yes to confirm or no to cancel.";
-        handled = true;
+      const pending = session.pending;
+      if (pending.kind === "paid_amount") {
+        const amount = parseRupeeAnswer(transcript);
+        if (amount !== null) {
+          const updated = withArgUpdate(pending.rawArgs, { new_paid_rupees: amount });
+          session.pending = null;
+          tool = { name: pending.name, arguments: updated };
+          confirmation = execute(pending.name, updated);
+          rememberPending(pending.name, updated);
+          handled = true;
+        }
+      } else if (pending.kind === "customer_choice") {
+        const resolved = resolveCustomerChoice(pending, transcript);
+        if (resolved !== null) {
+          const updated = withArgUpdate(pending.rawArgs, { customer: resolved.name });
+          session.pending = null;
+          tool = { name: pending.name, arguments: updated };
+          confirmation = execute(pending.name, updated);
+          rememberPending(pending.name, updated);
+          handled = true;
+        }
       } else {
+        const answer = confirmationAttempt(transcript);
+        if (answer === "yes") {
+          const confirmed = pending;
+          session.pending = null;
+          tool = { name: confirmed.name, arguments: confirmed.rawArgs };
+          confirmation = execute(confirmed.name, confirmed.rawArgs);
+          rememberPending(confirmed.name, confirmed.rawArgs);
+          handled = true;
+        } else if (answer === "no") {
+          session.pending = null;
+          confirmation = "Cancelled.";
+          handled = true;
+        } else if (answer === "ambiguous" || answer === "retry") {
+          // Keep the pending action; ask again instead of guessing.
+          confirmation =
+            answer === "ambiguous"
+              ? "I heard both yes and no. Please say yes to confirm or no to cancel."
+              : "Please say yes to confirm or no to cancel.";
+          handled = true;
+        }
+      }
+      if (!handled) {
         session.pending = null;
         pendingReplaced = true;
       }
@@ -1251,6 +1415,7 @@ export async function handleUtterance(
               break;
             }
             parts.push(execute(call.function.name, call.function.arguments));
+            if (rememberPending(call.function.name, call.function.arguments)) break;
           }
         }
         if (parts.length > 0) confirmation = parts.join(" ");

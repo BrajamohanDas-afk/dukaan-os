@@ -961,5 +961,149 @@ assert.equal(c6Good.language, "hi-IN");
 mockTranslateText = null;
 console.log("C6 translated number check ok");
 
+// Item 3: follow-up questions keep the waiting action
+for (const [index, phrase] of ["50", "50 rupaye", "pachaas rupaye"].entries()) {
+  const item3PaidDb = openDb(":memory:");
+  seedIfEmpty(item3PaidDb);
+  addCreditEntry(item3PaidDb, {
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    totalPaise: 11000,
+    paidPaise: 8000,
+    rawUtterance: "2 kg rice 110, 80 paid",
+  });
+  configureMock("Ramesh ka rice 1 kg kar do", "correct", {
+    name: "correct_last_entry",
+    arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+  });
+  const item3PaidSession = `i3-paid-${index}`;
+  let item3Reply = await handleUtterance(item3PaidDb, "test-key", Buffer.from("fake-audio"), null, item3PaidSession);
+  assert.ok(item3Reply.confirmation.includes("How much was paid?"), `item3 paid question: ${item3Reply.confirmation}`);
+  configureMock(phrase, "chatter", null);
+  item3Reply = await handleUtterance(item3PaidDb, "test-key", Buffer.from("fake-audio"), null, item3PaidSession);
+  const item3Latest = item3PaidDb
+    .prepare("SELECT amount_paise, paid_paise FROM entries WHERE status = 'active' ORDER BY id DESC LIMIT 1")
+    .get() as unknown as { amount_paise: number; paid_paise: number };
+  assert.equal(item3Latest.amount_paise, 5500);
+  assert.equal(item3Latest.paid_paise, 5000);
+  assert.equal(getUdhaarFor(item3PaidDb, ["Ramesh"]).rows[0]?.balancePaise, 500);
+  item3PaidDb.close();
+}
+
+for (const [index, answer] of ["Anil Verma", "Verma", "अनिल वर्मा"].entries()) {
+  const item3AnilDb = openDb(":memory:");
+  seedIfEmpty(item3AnilDb);
+  addCreditEntry(item3AnilDb, { customer: "Anil Kumar", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  addCreditEntry(item3AnilDb, { customer: "Anil Verma", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  const item3AnilEntriesBefore = (item3AnilDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+  configureMock("Anil ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Anil",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  const item3AnilSession = `i3-anil-${index}`;
+  let item3Reply = await handleUtterance(item3AnilDb, "test-key", Buffer.from("fake-audio"), null, item3AnilSession);
+  assert.ok(item3Reply.confirmation.includes("more than one customer"), `item3 anil question: ${item3Reply.confirmation}`);
+  assert.equal(
+    (item3AnilDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n,
+    item3AnilEntriesBefore,
+  );
+  configureMock(answer, "chatter", null);
+  item3Reply = await handleUtterance(item3AnilDb, "test-key", Buffer.from("fake-audio"), null, item3AnilSession);
+  assert.ok(item3Reply.confirmation.includes("Anil Verma's khata"), `item3 anil answer ${answer}: ${item3Reply.confirmation}`);
+  assert.equal(getStock(item3AnilDb, "Sugar")[0]?.qty, 14);
+  assert.equal(getUdhaarFor(item3AnilDb, ["Anil Verma"]).rows[0]?.balancePaise, 4500);
+  assert.equal(getUdhaarFor(item3AnilDb, ["Anil Kumar"]).rows[0]?.balancePaise, 0);
+  item3AnilDb.close();
+}
+
+// Vijay / Vijaya: old khata vs explicit new customer, for sales and payments
+for (const mode of ["sale-old", "sale-new", "payment-old", "payment-new"] as const) {
+  const vijayDb = openDb(":memory:");
+  seedIfEmpty(vijayDb);
+  addCreditEntry(vijayDb, { customer: "Vijaya", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+  const session = `i3-${mode}`;
+  if (mode.startsWith("sale")) {
+    configureMock("Vijay ko 1 kg sugar udhaar", "credit", {
+      name: "add_credit_entry",
+      arguments: JSON.stringify({
+        customer: "Vijay",
+        items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+        total_rupees: 45,
+        paid_rupees: 0,
+      }),
+    });
+  } else {
+    configureMock("Vijay ne 50 rupaye diye", "payment", {
+      name: "record_payment",
+      arguments: JSON.stringify({ customer: "Vijay", amount_rupees: 50 }),
+    });
+  }
+  let reply = await handleUtterance(vijayDb, "test-key", Buffer.from("fake-audio"), null, session);
+  assert.ok(reply.confirmation.includes("similar customer, Vijaya"), `${mode} question: ${reply.confirmation}`);
+  configureMock(mode.endsWith("old") ? "Vijaya" : "new customer Vijay", "chatter", null);
+  reply = await handleUtterance(vijayDb, "test-key", Buffer.from("fake-audio"), null, session);
+  if (mode === "sale-old") {
+    assert.ok(reply.confirmation.includes("Vijaya's khata"), `sale-old reply: ${reply.confirmation}`);
+    assert.equal(getUdhaarFor(vijayDb, ["Vijaya"]).rows[0]?.balancePaise, 14500);
+    assert.equal((vijayDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 1);
+  } else if (mode === "sale-new") {
+    assert.ok(reply.confirmation.includes("Vijay's khata"), `sale-new reply: ${reply.confirmation}`);
+    assert.equal(getUdhaarFor(vijayDb, ["Vijay"]).rows[0]?.balancePaise, 4500);
+    assert.equal(getUdhaarFor(vijayDb, ["Vijaya"]).rows[0]?.balancePaise, 10000);
+    assert.equal((vijayDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 2);
+  } else if (mode === "payment-old") {
+    assert.ok(reply.confirmation.includes("Vijaya paid ₹50"), `payment-old reply: ${reply.confirmation}`);
+    assert.equal(getUdhaarFor(vijayDb, ["Vijaya"]).rows[0]?.balancePaise, 5000);
+    assert.equal((vijayDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 1);
+  } else {
+    assert.ok(reply.confirmation.includes("Vijay paid ₹50"), `payment-new reply: ${reply.confirmation}`);
+    assert.equal(getUdhaarFor(vijayDb, ["Vijay"]).rows[0]?.balancePaise, -5000);
+    assert.equal(getUdhaarFor(vijayDb, ["Vijaya"]).rows[0]?.balancePaise, 10000);
+    assert.equal((vijayDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 2);
+  }
+  vijayDb.close();
+}
+
+// A full new command replaces an unresolved customer-choice action
+{
+  const replaceDb = openDb(":memory:");
+  seedIfEmpty(replaceDb);
+  addCreditEntry(replaceDb, { customer: "Anil Kumar", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  addCreditEntry(replaceDb, { customer: "Anil Verma", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  addCreditEntry(replaceDb, { customer: "Sunita", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("Anil ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Anil",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  let reply = await handleUtterance(replaceDb, "test-key", Buffer.from("fake-audio"), null, "i3-replace");
+  assert.ok(reply.confirmation.includes("more than one customer"), reply.confirmation);
+  configureMock("Sunita ko 2 kg rice udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Sunita",
+      items: [{ name: "Rice", qty: 2, unit: "kg" }],
+      total_rupees: 110,
+      paid_rupees: 0,
+    }),
+  });
+  reply = await handleUtterance(replaceDb, "test-key", Buffer.from("fake-audio"), null, "i3-replace");
+  assert.ok(reply.confirmation.includes("Sunita's khata"), reply.confirmation);
+  assert.ok(reply.confirmation.includes("previous waiting request was not saved"), reply.confirmation);
+  assert.equal(getStock(replaceDb, "Sugar")[0]?.qty, 15);
+  assert.equal(getStock(replaceDb, "Rice")[0]?.qty, 23);
+  replaceDb.close();
+}
+console.log("Item 3 follow-up questions ok");
+
 db.close();
 console.log("agent check ok");

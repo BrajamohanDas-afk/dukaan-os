@@ -938,11 +938,17 @@ export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): Credi
   }
 }
 
-export function recordPayment(db: DatabaseSync, customerName: string, amountPaise: number, rawUtterance: string): PaymentResult {
+export function recordPayment(
+  db: DatabaseSync,
+  customerName: string,
+  amountPaise: number,
+  rawUtterance: string,
+  forceNew = false,
+): PaymentResult {
   if (!Number.isInteger(amountPaise) || amountPaise <= 0) throw new Error("zero_payment");
   db.exec("BEGIN");
   try {
-    const customer = findOrCreateCustomer(db, customerName);
+    const customer = findOrCreateCustomer(db, customerName, forceNew);
     const info = db
       .prepare("INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance) VALUES (?, 'payment', ?, 0, ?)")
       .run(customer.id, amountPaise, rawUtterance);
