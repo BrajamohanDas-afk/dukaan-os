@@ -6,6 +6,8 @@
 const TARGET_SAMPLE_RATE = 16000;
 const BAR_COUNT = 40;
 const MAX_RECORD_MS = 60000;
+const CAPTURE_BUFFER_SIZE = 1024;
+const RECORD_TAIL_MS = 200;
 const MIN_SAMPLES = 1600; // about 100 ms at 16 kHz
 const PEAK_FLOOR = 0.0008;
 const DEFAULT_TOTAL_TIME = "0:04";
@@ -485,6 +487,10 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
   function teardownCapture(sess) {
     if (!sess) return;
     sess.stopped = true;
+    if (sess.tailTimerId) {
+      window.clearTimeout(sess.tailTimerId);
+      sess.tailTimerId = 0;
+    }
     try {
       sess.processor.onaudioprocess = null;
     } catch {
@@ -595,7 +601,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
       }
 
       const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const processor = ctx.createScriptProcessor(CAPTURE_BUFFER_SIZE, 1, 1);
       const sink = ctx.createGain();
       sink.gain.value = 0;
       let analyser = null;
@@ -618,13 +624,22 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
         chunks: [],
         sampleRate: ctx.sampleRate || TARGET_SAMPLE_RATE,
         stopped: false,
+        hasAudio: false,
         startedAt: performance.now(),
         timerId: 0,
         rafId: 0,
+        tailTimerId: 0,
       };
       processor.onaudioprocess = (event) => {
         if (sess.stopped) return;
         sess.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+        if (!sess.hasAudio) {
+          sess.hasAudio = true;
+          if (session === sess && phase === "recording") {
+            setResultText(els.transcript, COPY.listening, true);
+            setStatus("listening", "Listening");
+          }
+        }
       };
       source.connect(processor);
       processor.connect(sink);
@@ -648,12 +663,12 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     }
   }
 
-  async function requestVoice(blob, language) {
+  async function requestVoice(blob, language, recordingId) {
     let response;
     try {
       response = await fetchWithAuth(`/api/voice?language=${encodeURIComponent(language || "auto")}`, {
         method: "POST",
-        headers: { "content-type": "audio/wav" },
+        headers: { "content-type": "audio/wav", "x-recording-id": recordingId },
         body: blob,
         signal,
         forcePrompt: true,
@@ -672,20 +687,24 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
 
     if (!response.ok) {
       const code = data && typeof data.error === "string" ? data.error : "";
+      const serverMessage = data && typeof data.message === "string" ? data.message.trim() : "";
       if (code === "missing_key") {
         throw new ConsoleError("Voice is not configured on this server. Add SARVAM_API_KEY to .env and restart the server.");
       }
       if (response.status === 401 || code === "unauthorized") {
         throw new ConsoleError("That PIN did not match. Try speaking again to re-enter the shop PIN.");
       }
+      if (response.status === 413 || code === "too_large") {
+        throw new ConsoleError(serverMessage || "Recording is too large. Keep it under 5 MB.");
+      }
       if (response.status === 429 || code === "rate_limited") {
-        throw new ConsoleError("Too many requests right now. Wait a minute, then try again.");
+        throw new ConsoleError(serverMessage || "Too many requests right now. Wait a minute, then try again.");
       }
       if (code === "empty_audio") {
         throw new ConsoleError("No audio reached the server. Hold the button, speak, then release.");
       }
       if (code === "voice_failed") {
-        throw new ConsoleError(`The voice service could not finish that line (server ${response.status}). Check the server log, then try again.`);
+        throw new ConsoleError(serverMessage || "The voice service could not finish that line. Please try again.");
       }
       throw new ConsoleError(`The server could not handle that recording (${response.status}). Try again in a moment.`);
     }
@@ -715,7 +734,8 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
   async function sendRecording(blob) {
     let data;
     try {
-      data = await requestVoice(blob, typeof getLanguage === "function" ? getLanguage() : "auto");
+      const recordingId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+      data = await requestVoice(blob, typeof getLanguage === "function" ? getLanguage() : "auto", recordingId);
     } catch (error) {
       if (destroyed) return;
       console.error("voice_request_failed", error);
@@ -736,23 +756,11 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     }
   }
 
-  function stopRecording() {
-    const sess = session;
-    if (!sess || phase !== "recording") return;
-    phase = "processing";
-    held = false;
-    input = null;
+  function finishRecording(sess) {
+    if (destroyed || session !== sess) return;
     session = null;
-
-    const durationMs = Math.min(MAX_RECORD_MS, Math.max(0, performance.now() - sess.startedAt));
     stopMeters(sess);
     teardownCapture(sess);
-
-    els.timerElapsed.textContent = "0:00";
-    els.timerTotal.textContent = formatClock(durationMs);
-    setTalk(true, LABELS.thinking, false);
-    setStatus("thinking", "Thinking");
-    setResultText(els.transcript, COPY.thinking, true);
 
     const merged = mergeChunks(sess.chunks);
     const mono = resample(merged, sess.sampleRate, TARGET_SAMPLE_RATE);
@@ -764,6 +772,23 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     void sendRecording(blob);
   }
 
+  function stopRecording() {
+    const sess = session;
+    if (!sess || phase !== "recording") return;
+    phase = "processing";
+    held = false;
+    input = null;
+
+    const durationMs = Math.min(MAX_RECORD_MS, Math.max(0, performance.now() - sess.startedAt));
+    els.timerElapsed.textContent = "0:00";
+    els.timerTotal.textContent = formatClock(durationMs);
+    setTalk(true, LABELS.thinking, false);
+    setStatus("thinking", "Thinking");
+    setResultText(els.transcript, COPY.thinking, true);
+    // Keep capturing for a short tail so the last buffer is not lost.
+    sess.tailTimerId = window.setTimeout(() => finishRecording(sess), RECORD_TAIL_MS);
+  }
+
   function press(kind) {
     if (destroyed || phase !== "idle") return;
     held = true;
@@ -773,8 +798,8 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     stopAudio();
     phase = "starting";
     els.timerElapsed.textContent = "0:00";
-    setResultText(els.transcript, COPY.listening, true);
-    setStatus("listening", "Listening");
+    setResultText(els.transcript, "Opening microphone…", true);
+    setStatus("ready", "Starting mic");
     setTalk(false, LABELS.held, true);
     startCapture().catch((error) => {
       if (destroyed) return;

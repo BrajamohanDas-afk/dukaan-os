@@ -618,8 +618,8 @@ assert.deepEqual(
 assert.equal(snap.summary.pending_paise, 29000);
 assert.equal(snap.summary.customers_count, 4);
 assert.equal(snap.summary.pending_customers_count, 3);
-// entries_today counts every entry created today, including the corrected original and cash sale
-assert.equal(snap.summary.entries_today, 8);
+// B8: entries_today counts active entries only (a corrected original is excluded)
+assert.equal(snap.summary.entries_today, 7);
 // pending change only counts active entries: +15000 +12000 +7000 +4000 -5000 -4000
 assert.equal(snap.summary.pending_change_today_paise, 29000);
 assert.equal(snap.entries.length, 8);
@@ -1124,7 +1124,7 @@ a2Db.close();
 // A4: item-level corrections keep the rest of the bill and adjust the total
 const a4Db = openDb(":memory:");
 seedIfEmpty(a4Db);
-const a4Sale = addCreditEntry(a4Db, {
+addCreditEntry(a4Db, {
   customer: "Ramesh",
   items: [
     { name: "Rice", qty: 2, unit: "kg" },
@@ -1258,6 +1258,143 @@ rmSync(seedDbPath, { force: true });
 rmSync(`${seedDbPath}-wal`, { force: true });
 rmSync(`${seedDbPath}-shm`, { force: true });
 
+// B5: a zero price in stock-in means no price given
+const b5Db = openDb(":memory:");
+seedIfEmpty(b5Db);
+const b5Stock = recordStockIn(b5Db, {
+  item: "Sugar",
+  qty: 2,
+  unit: "kg",
+  unitPricePaise: 0,
+  rawUtterance: "2 kg sugar no price",
+});
+assert.equal(b5Stock.pricePaise, 4500);
+assert.equal(b5Stock.qty, 17);
+assert.equal(findItemStock(b5Db, "Sugar")?.price_paise, 4500);
+b5Db.close();
+
+// B8: shared totals are positive balances only, active entries only
+const b8Db = openDb(":memory:");
+seedIfEmpty(b8Db);
+addCreditEntry(b8Db, { customer: "Advance", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+recordPayment(b8Db, "Advance", 15000, "overpaid");
+addCreditEntry(b8Db, { customer: "Owes", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+const b8Udhaar = getUdhaar(b8Db);
+assert.equal(b8Udhaar.totalPaise, 10000);
+assert.equal(ledgerSnapshot(b8Db).summary.pending_paise, 10000);
+assert.equal(getUdhaarFor(b8Db, ["Advance", "Owes"]).totalPaise, 10000);
+const b8FixDb = openDb(":memory:");
+seedIfEmpty(b8FixDb);
+addCreditEntry(b8FixDb, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+correctLastEntry(b8FixDb, { customer: "Ramesh", newTotalPaise: 4000, rawUtterance: "fix" });
+assert.equal(ledgerSnapshot(b8FixDb).summary.entries_today, 1);
+assert.equal(getDailySummary(b8FixDb).entries, 1);
+b8FixDb.close();
+b8Db.close();
+
+// B9: "today" uses IST (UTC+5:30) in both screen snapshot and voice summary
+const b9Db = openDb(":memory:");
+seedIfEmpty(b9Db);
+const b9First = addCreditEntry(b9Db, {
+  customer: "Ramesh",
+  items: [],
+  totalPaise: 10000,
+  paidPaise: 0,
+  rawUtterance: "2 am IST",
+});
+const b9Second = addCreditEntry(b9Db, {
+  customer: "Sunita",
+  items: [],
+  totalPaise: 5000,
+  paidPaise: 0,
+  rawUtterance: "11:30 pm IST yesterday",
+});
+b9Db.prepare("UPDATE entries SET created_at = ? WHERE id = ?").run("2026-12-27 20:30:00", b9First.entryId);
+b9Db.prepare("UPDATE entries SET created_at = ? WHERE id = ?").run("2026-12-27 18:00:00", b9Second.entryId);
+const b9Now = Date.parse("2026-12-28T10:00:00+05:30");
+const b9Snap = ledgerSnapshot(b9Db, b9Now);
+assert.equal(b9Snap.summary.entries_today, 1);
+assert.equal(b9Snap.summary.pending_change_today_paise, 10000);
+const b9Daily = getDailySummary(b9Db, b9Now);
+assert.equal(b9Daily.entries, 1);
+assert.equal(b9Daily.udhaarPaise, 10000);
+b9Db.close();
+
+// C1: spoken fractions
+assert.equal(convertQty(2, "aadha kilo", "kg"), 1);
+assert.equal(convertQty(0.5, "dozen", "piece"), 6);
+assert.equal(convertQty(0.5, "aadha dozen", "piece"), 6);
+assert.equal(convertQty(1, "aadha dozen", "piece"), 6);
+assert.equal(convertQty(1.5, "dedh kilo", "kg"), 1.5);
+assert.equal(convertQty(1, "dedh litre", "litre"), 1.5);
+const c2Db = openDb(":memory:");
+seedIfEmpty(c2Db);
+assert.equal(findItemStock(c2Db, "ময়দা"), null);
+c2Db.close();
+
+// C3: a zero payment is refused
+const c3Db = openDb(":memory:");
+seedIfEmpty(c3Db);
+addCreditEntry(c3Db, { customer: "Ramesh", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+assert.throws(() => recordPayment(c3Db, "Ramesh", 0, "zero payment"), /zero_payment/);
+assert.equal(getUdhaarFor(c3Db, ["Ramesh"]).rows[0]?.balancePaise, 10000);
+c3Db.close();
+
+// C4: sales and corrections write stock movements and store unit price
+const c4Db = openDb(":memory:");
+seedIfEmpty(c4Db);
+addCreditEntry(c4Db, {
+  customer: "Ramesh",
+  items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+  totalPaise: 9000,
+  paidPaise: 0,
+  rawUtterance: "2 kg sugar",
+});
+const c4Sale = c4Db
+  .prepare(
+    `SELECT sm.delta_qty AS delta_qty, sm.reason AS reason, ei.unit_price_paise AS unit_price
+       FROM stock_movements sm
+       JOIN items i ON i.id = sm.item_id
+       JOIN entry_items ei ON ei.item_id = i.id
+      WHERE i.name = 'Sugar'`,
+  )
+  .get() as unknown as { delta_qty: number; reason: string; unit_price: number };
+assert.equal(c4Sale.delta_qty, -2);
+assert.ok(c4Sale.reason.startsWith("sale: "));
+assert.equal(c4Sale.unit_price, 4500);
+correctLastEntry(c4Db, {
+  customer: "Ramesh",
+  newItems: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  rawUtterance: "sugar 1 kg",
+});
+const c4Correction = c4Db
+  .prepare(
+    `SELECT delta_qty, reason FROM stock_movements
+      WHERE reason LIKE 'correction: %' ORDER BY id DESC LIMIT 1`,
+  )
+  .get() as unknown as { delta_qty: number; reason: string };
+assert.equal(c4Correction.delta_qty, 1);
+assert.ok(c4Correction.reason.includes("sugar 1 kg"));
+c4Db.close();
+
+// C5: Urdu customer name falls back to the plain normalised name
+const c5Db = openDb(":memory:");
+seedIfEmpty(c5Db);
+const c5First = addCreditEntry(c5Db, { customer: "محمد", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+const c5Second = addCreditEntry(c5Db, { customer: "محمد", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+assert.equal(c5First.customer, "محمد");
+assert.equal(c5Second.customer, "محمد");
+assert.equal(c5Second.balancePaise, 2000);
+assert.equal((c5Db.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 1);
+c5Db.close();
+
+console.log("wave B ledger fixes ok");
 console.log("wave A ledger fixes ok");
 console.log("unit and product fixes ok");
 console.log("ledger check ok");

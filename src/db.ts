@@ -116,7 +116,31 @@ export function openDb(path: string): DatabaseSync {
   return db;
 }
 
-export function ledgerSnapshot(db: DatabaseSync): LedgerSnapshot {
+const IST_OFFSET_MS = 330 * 60_000;
+
+export function istDayKey(nowMs = Date.now()): string {
+  const shifted = new Date(nowMs + IST_OFFSET_MS);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
+}
+
+function istDayRange(nowMs: number): { start: string; end: string } {
+  const shifted = new Date(nowMs + IST_OFFSET_MS);
+  const startMs = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - IST_OFFSET_MS;
+  const format = (ms: number): string => {
+    const date = new Date(ms);
+    const pad = (value: number): string => String(value).padStart(2, "0");
+    return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
+  };
+  return { start: format(startMs), end: format(startMs + 24 * 60 * 60_000) };
+}
+
+function positivePendingTotal(rows: { balance_paise: number }[]): number {
+  let total = 0;
+  for (const row of rows) if (row.balance_paise > 0) total += row.balance_paise;
+  return total;
+}
+
+export function ledgerSnapshot(db: DatabaseSync, nowMs = Date.now()): LedgerSnapshot {
   const customers = db
     .prepare(
       `SELECT c.name AS name,
@@ -205,19 +229,20 @@ export function ledgerSnapshot(db: DatabaseSync): LedgerSnapshot {
   }));
 
   const pendingCustomers = customers.filter((row) => row.balance_paise > 0);
-  const pendingPaise = pendingCustomers.reduce((sum, row) => sum + row.balance_paise, 0);
+  const pendingPaise = positivePendingTotal(customers);
+  const range = istDayRange(nowMs);
 
   const today = db
     .prepare(
       `SELECT COUNT(*) AS entries_today,
               COALESCE(SUM(CASE
-                WHEN status = 'active' AND kind = 'credit' THEN amount_paise - paid_paise
-                WHEN status = 'active' AND kind = 'payment' THEN -amount_paise
+                WHEN kind = 'credit' THEN amount_paise - paid_paise
+                WHEN kind = 'payment' THEN -amount_paise
                 ELSE 0 END), 0) AS pending_change_today_paise
          FROM entries
-        WHERE date(created_at) = date('now')`,
+        WHERE status = 'active' AND created_at >= ? AND created_at < ?`,
     )
-    .get() as unknown as { entries_today: number; pending_change_today_paise: number };
+    .get(range.start, range.end) as unknown as { entries_today: number; pending_change_today_paise: number };
 
   const lastEntry = db.prepare("SELECT MAX(created_at) AS last_entry_at FROM entries").get() as unknown as {
     last_entry_at: string | null;
@@ -248,7 +273,6 @@ const ITEM_ALIASES: Record<string, string> = {
   "పిండి": "Flour",
   "గోధుమ పిండి": "Flour",
   "আটা": "Flour",
-  "ময়দা": "Flour",
   "લોટ": "Flour",
   "ಹಿಟ್ಟು": "Flour",
   "മാവ്": "Flour",
@@ -520,7 +544,17 @@ const UNIT_SPECS: Record<string, UnitSpec> = {
   "half litre": { dimension: "volume", factor: 0.5, phrase: true },
   "half liter": { dimension: "volume", factor: 0.5, phrase: true },
   "aadha l": { dimension: "volume", factor: 0.5, phrase: true },
+  "dedh litre": { dimension: "volume", factor: 1.5, phrase: true },
+  "dedh liter": { dimension: "volume", factor: 1.5, phrase: true },
+  "dedh l": { dimension: "volume", factor: 1.5, phrase: true },
+  "dhai litre": { dimension: "volume", factor: 2.5, phrase: true },
+  "dhai liter": { dimension: "volume", factor: 2.5, phrase: true },
+  "sawa litre": { dimension: "volume", factor: 1.25, phrase: true },
+  "sawa liter": { dimension: "volume", factor: 1.25, phrase: true },
   "आधा लीटर": { dimension: "volume", factor: 0.5, phrase: true },
+  "डेढ़ लीटर": { dimension: "volume", factor: 1.5, phrase: true },
+  "डेढ लीटर": { dimension: "volume", factor: 1.5, phrase: true },
+  "ढाई लीटर": { dimension: "volume", factor: 2.5, phrase: true },
   "लीटर": { dimension: "volume", factor: 1 },
   "मिलीलीटर": { dimension: "volume", factor: 0.001 },
   l: { dimension: "volume", factor: 1 },
@@ -565,9 +599,16 @@ export function convertQty(qty: number, fromUnit: string, toUnit: string): numbe
   const toSpec = UNIT_SPECS[to];
   if (fromSpec === undefined || toSpec === undefined) return null;
   if (fromSpec.dimension !== toSpec.dimension) return null;
-  // A quantity-phrase unit ("aadha kilo", "dedh kilo") already carries the amount
-  // when the model sends qty != 1 alongside it; use qty as the base unit then.
-  const factor = fromSpec.phrase === true && qty !== 1 ? 1 : fromSpec.factor;
+  let factor = fromSpec.factor;
+  if (fromSpec.phrase === true) {
+    if (Math.abs(qty - fromSpec.factor) < 1e-9) {
+      // Model already converted the phrase to its base quantity (1.5 with "dedh kilo").
+      factor = 1;
+    } else if (from === "aadha dozen" && qty === 0.5) {
+      // "0.5" with the phrase "aadha dozen" means half a dozen, six pieces.
+      factor = 12;
+    }
+  }
   return roundQty((qty * factor) / toSpec.factor);
 }
 
@@ -728,9 +769,16 @@ function nameStartsWithWords(savedName: string, spokenWords: string[]): boolean 
 }
 
 export function matchCustomers(db: DatabaseSync, name: string): CustomerMatch {
-  const key = customerKey(name);
-  if (key === "") return { kind: "none" };
   const rows = db.prepare("SELECT id, name FROM customers ORDER BY id ASC").all() as unknown as CustomerRow[];
+  const key = customerKey(name);
+  if (key === "") {
+    const plain = normName(name);
+    if (plain === "") return { kind: "none" };
+    const exactPlain = rows.filter((row) => normName(row.name) === plain);
+    if (exactPlain.length === 1) return { kind: "exact", customer: exactPlain[0]! };
+    if (exactPlain.length > 1) return { kind: "multiple", customers: exactPlain };
+    return { kind: "none" };
+  }
   const exact = rows.filter((row) => customerKey(row.name) === key);
   if (exact.length === 1) return { kind: "exact", customer: exact[0]! };
   if (exact.length > 1) return { kind: "multiple", customers: exact };
@@ -853,8 +901,19 @@ export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): Credi
       if (row.stock_qty < qty) {
         throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
       }
-      db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(entryId, row.id, qty, row.unit);
+      db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit, unit_price_paise) VALUES (?, ?, ?, ?, ?)").run(
+        entryId,
+        row.id,
+        qty,
+        row.unit,
+        row.price_paise,
+      );
       db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty - ?, 6) WHERE id = ?").run(qty, row.id);
+      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(
+        row.id,
+        -qty,
+        "sale: " + input.rawUtterance,
+      );
     }
     db.exec("COMMIT");
     return {
@@ -871,6 +930,7 @@ export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): Credi
 }
 
 export function recordPayment(db: DatabaseSync, customerName: string, amountPaise: number, rawUtterance: string): PaymentResult {
+  if (!Number.isInteger(amountPaise) || amountPaise <= 0) throw new Error("zero_payment");
   db.exec("BEGIN");
   try {
     const customer = findOrCreateCustomer(db, customerName);
@@ -888,7 +948,7 @@ export function recordPayment(db: DatabaseSync, customerName: string, amountPais
 export function getUdhaar(db: DatabaseSync, customer?: string): UdhaarResult {
   const rows = ledgerSnapshot(db).customers;
   if (customer === undefined) {
-    return { totalPaise: rows.reduce((sum, row) => sum + row.balance_paise, 0), rows };
+    return { totalPaise: positivePendingTotal(rows), rows };
   }
   const match = findCustomer(db, customer);
   const name = match?.name ?? customer.trim();
@@ -897,14 +957,13 @@ export function getUdhaar(db: DatabaseSync, customer?: string): UdhaarResult {
 }
 
 export function getUdhaarFor(db: DatabaseSync, names: string[]): UdhaarNamesResult {
-  let totalPaise = 0;
   const rows = names.map((raw): UdhaarNameRow => {
     const match = findCustomer(db, raw);
     if (!match) return { name: raw.trim(), balancePaise: 0, found: false };
     const balancePaise = customerBalance(db, match.id);
-    totalPaise += balancePaise;
     return { name: match.name, balancePaise, found: true };
   });
+  const totalPaise = rows.reduce((sum, row) => sum + Math.max(0, row.balancePaise), 0);
   return { totalPaise, rows };
 }
 
@@ -1208,27 +1267,41 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
         throw new Error(paid > total ? `paid_exceeds_total:${paid}:${total}` : "bad_args");
       }
       const kind = total - paid > 0 ? "credit" : "cash_sale";
-      for (const oldItem of oldItems) {
-        db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty + ?, 6) WHERE id = ?").run(oldItem.qty, oldItem.item_id);
-      }
       const info = db
         .prepare(
           "INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance, reverses_entry_id) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .run(original.customer_id, kind, total, paid, input.rawUtterance, original.id);
       newEntryId = Number(info.lastInsertRowid);
-      for (const line of effective.values()) {
-        const row = db.prepare("SELECT * FROM items WHERE id = ?").get(line.row.id) as unknown as ItemRow;
-        if (row.stock_qty < line.qty) {
-          throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
+      const itemIds = new Set([...oldQty.keys(), ...effective.keys()]);
+      for (const itemId of itemIds) {
+        const row = db.prepare("SELECT * FROM items WHERE id = ?").get(itemId) as unknown as ItemRow;
+        const oldLineQty = oldQty.get(itemId) ?? 0;
+        const newLine = effective.get(itemId);
+        const newLineQty = newLine?.qty ?? 0;
+        const stockChange = roundQty(oldLineQty - newLineQty);
+        const finalStock = roundQty(row.stock_qty + stockChange);
+        if (finalStock < 0) {
+          const available = roundQty(row.stock_qty + oldLineQty);
+          throw new Error("insufficient_stock:" + row.name + ":" + available + ":" + row.unit);
         }
-        db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(
-          newEntryId,
-          row.id,
-          line.qty,
-          row.unit,
-        );
-        db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty - ?, 6) WHERE id = ?").run(line.qty, row.id);
+        if (stockChange !== 0) {
+          db.prepare("UPDATE items SET stock_qty = ? WHERE id = ?").run(finalStock, itemId);
+          db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(
+            itemId,
+            stockChange,
+            "correction: " + input.rawUtterance,
+          );
+        }
+        if (newLine !== undefined && newLineQty > 0) {
+          db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit, unit_price_paise) VALUES (?, ?, ?, ?, ?)").run(
+            newEntryId,
+            itemId,
+            newLineQty,
+            row.unit,
+            row.price_paise,
+          );
+        }
       }
       resultKind = kind;
       resultTotal = total;
@@ -1313,7 +1386,8 @@ export function lastEntryContext(db: DatabaseSync): LastEntryContext | null {
   return { customer: entry.customer, kind: entry.kind, amountPaise: entry.amount_paise, items };
 }
 
-export function getDailySummary(db: DatabaseSync): DailySummary {
+export function getDailySummary(db: DatabaseSync, nowMs = Date.now()): DailySummary {
+  const range = istDayRange(nowMs);
   const row = db
     .prepare(
       `SELECT
@@ -1323,9 +1397,9 @@ export function getDailySummary(db: DatabaseSync): DailySummary {
          COALESCE(SUM(CASE WHEN kind IN ('credit', 'cash_sale') THEN paid_paise ELSE 0 END), 0) AS cash_paid_paise
        FROM entries
        WHERE status = 'active'
-         AND date(created_at, 'localtime') = date('now', 'localtime')`,
+         AND created_at >= ? AND created_at < ?`,
     )
-    .get() as unknown as { entries: number; udhaar_paise: number; payments_paise: number; cash_paid_paise: number };
+    .get(range.start, range.end) as unknown as { entries: number; udhaar_paise: number; payments_paise: number; cash_paid_paise: number };
   return {
     entries: row.entries,
     udhaarPaise: row.udhaar_paise,

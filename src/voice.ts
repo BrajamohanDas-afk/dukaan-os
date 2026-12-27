@@ -1,9 +1,12 @@
 const SARVAM_BASE = "https://api.sarvam.ai";
 
-async function sarvamFetch(apiKey: string, path: string, init: RequestInit): Promise<unknown> {
+const SARVAM_TIMEOUT_MS = 15_000;
+
+async function sarvamFetch(apiKey: string, path: string, init: RequestInit, timeoutMs = SARVAM_TIMEOUT_MS): Promise<unknown> {
   const res = await fetch(`${SARVAM_BASE}${path}`, {
     ...init,
     headers: { "api-subscription-key": apiKey, ...(init.headers ?? {}) },
+    signal: init.signal ?? AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     const body = await res.text();
@@ -49,35 +52,42 @@ function isIntent(value: string): value is Intent {
 }
 
 export async function classifyIntent(apiKey: string, transcript: string): Promise<IntentResult> {
-  try {
-    const body = JSON.stringify({
-      model: "sarvam-prism",
-      state: transcript,
-      questions: {
-        intent: {
-          type: "choice",
-          instructions: "What does the shopkeeper want the billing assistant to do?",
-          criteria: INTENT_CRITERIA,
-        },
+  const body = JSON.stringify({
+    model: "sarvam-prism",
+    state: transcript,
+    questions: {
+      intent: {
+        type: "choice",
+        instructions: "What does the shopkeeper want the billing assistant to do?",
+        criteria: INTENT_CRITERIA,
       },
-    });
-    const raw = await sarvamFetch(apiKey, "/v2/systemone", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-    });
-    const answers = (raw as { answers?: Record<string, unknown> } | null)?.answers;
-    const answer = answers?.["intent"] as { choice?: unknown; confidence?: unknown; probabilities?: unknown } | undefined;
-    if (!answer || typeof answer.choice !== "string") {
-      throw new Error("missing intent answer");
+    },
+  });
+  let lastError: unknown = null;
+  // Read-only intent classification is safe to retry once; after this the
+  // caller may write to SQLite and no retry is allowed.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const raw = await sarvamFetch(
+        apiKey,
+        "/v2/systemone",
+        { method: "POST", headers: { "content-type": "application/json" }, body },
+        8_000,
+      );
+      const answers = (raw as { answers?: Record<string, unknown> } | null)?.answers;
+      const answer = answers?.["intent"] as { choice?: unknown; confidence?: unknown; probabilities?: unknown } | undefined;
+      if (!answer || typeof answer.choice !== "string") {
+        throw new Error("missing intent answer");
+      }
+      const choice = answer.choice;
+      const confidence = typeof answer.confidence === "number" && Number.isFinite(answer.confidence) ? answer.confidence : 0;
+      return { intent: isIntent(choice) ? choice : "unknown", confidence };
+    } catch (error) {
+      lastError = error;
     }
-    const choice = answer.choice;
-    const confidence = typeof answer.confidence === "number" && Number.isFinite(answer.confidence) ? answer.confidence : 0;
-    return { intent: isIntent(choice) ? choice : "unknown", confidence };
-  } catch (error) {
-    console.warn("intent_router_failed", error instanceof Error ? error.message : String(error));
-    return { intent: "unknown", confidence: 0 };
   }
+  console.warn("intent_router_failed", lastError instanceof Error ? lastError.message : String(lastError));
+  return { intent: "unknown", confidence: 0 };
 }
 
 interface TtsVoice {
@@ -117,17 +127,22 @@ export async function tts(
   languageCode: string | null,
 ): Promise<{ audioBase64: string; language: string }> {
   const voice = ttsLanguage(languageCode);
-  const raw = await sarvamFetch(apiKey, "/text-to-speech", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      text,
-      language_code: voice.code,
-      speaker: voice.speaker,
-      model: voice.model,
-      output_audio_codec: "wav",
-    }),
-  });
+  const raw = await sarvamFetch(
+    apiKey,
+    "/text-to-speech",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        text,
+        language_code: voice.code,
+        speaker: voice.speaker,
+        model: voice.model,
+        output_audio_codec: "wav",
+      }),
+    },
+    20_000,
+  );
   const audios = (raw as TtsResponse | null)?.audios;
   const first = Array.isArray(audios) ? audios[0] : undefined;
   if (typeof first !== "string" || first.length === 0) {
@@ -143,17 +158,22 @@ interface TranslateResponse {
 export async function translateText(apiKey: string, text: string, targetLanguageCode: string): Promise<string> {
   const target = targetLanguageCode === "or-IN" ? "od-IN" : targetLanguageCode;
   if (target.startsWith("en")) return text;
-  const raw = await sarvamFetch(apiKey, "/translate", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      input: text,
-      source_language_code: "en-IN",
-      target_language_code: target,
-      model: "mayura:v1",
-      mode: "modern-colloquial",
-    }),
-  });
+  const raw = await sarvamFetch(
+    apiKey,
+    "/translate",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        input: text,
+        source_language_code: "en-IN",
+        target_language_code: target,
+        model: "mayura:v1",
+        mode: "modern-colloquial",
+      }),
+    },
+    10_000,
+  );
   const translated = (raw as TranslateResponse | null)?.translated_text;
   if (typeof translated !== "string" || translated.length === 0) {
     throw new Error("translate returned no translated_text");
@@ -196,7 +216,7 @@ const NATIVE_SCRIPT_RANGES: ReadonlyArray<{
   { code: "ml-IN", ranges: [[0x0d00, 0x0d7f]] },
 ];
 
-function nativeScriptLanguage(transcript: string): ResponseLanguageCode | null {
+function nativeScriptLanguage(transcript: string, detected: string | null): ResponseLanguageCode | null {
   for (const char of transcript) {
     const codePoint = char.codePointAt(0);
     if (codePoint === undefined) continue;
@@ -204,7 +224,10 @@ function nativeScriptLanguage(transcript: string): ResponseLanguageCode | null {
     if (codePoint === 0x0964 || codePoint === 0x0965) continue;
     for (const { code, ranges } of NATIVE_SCRIPT_RANGES) {
       for (const [lo, hi] of ranges) {
-        if (codePoint >= lo && codePoint <= hi) return code;
+        if (codePoint >= lo && codePoint <= hi) {
+          if (code === "hi-IN" && detected === "mr-IN") return "mr-IN";
+          return code;
+        }
       }
     }
   }
@@ -230,7 +253,6 @@ export function resolveResponseLanguage(
   requested: string | null,
   sticky: string | null,
 ): string {
-  void sttLanguage;
   const requestedCode = requested?.trim() ?? "";
   if (isResponseLanguage(requestedCode)) return requestedCode;
 
@@ -239,7 +261,7 @@ export function resolveResponseLanguage(
   const stickySupported = isResponseLanguage(stickyCode);
   if (trimmed.length === 0) return stickySupported ? stickyCode : "en-IN";
 
-  const native = nativeScriptLanguage(trimmed);
+  const native = nativeScriptLanguage(trimmed, sttLanguage);
   if (native !== null) return native;
 
   const short = trimmed.length <= 14 || trimmed.split(/\s+/).length <= 2;
@@ -252,6 +274,30 @@ export function resolveResponseLanguage(
   return "en-IN";
 }
 
+const DIGIT_ZEROES = [0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66, 0x0660, 0x06f0];
+
+export function numbersMatch(original: string, translated: string): boolean {
+  const extract = (value: string): string[] => {
+    let mapped = "";
+    for (const char of value) {
+      const codePoint = char.codePointAt(0) ?? 0;
+      let textChar = char;
+      for (const zero of DIGIT_ZEROES) {
+        if (codePoint >= zero && codePoint <= zero + 9) {
+          textChar = String(codePoint - zero);
+          break;
+        }
+      }
+      mapped += textChar;
+    }
+    const numbers = mapped.replace(/(?<=\d),(?=\d)/g, "").match(/\d+(?:\.\d+)?/g) ?? [];
+    return numbers.map((number) => String(Number(number))).sort();
+  };
+  const before = extract(original);
+  const after = extract(translated);
+  return before.length === after.length && before.every((value, index) => value === after[index]);
+}
+
 export async function synthesize(
   apiKey: string,
   text: string,
@@ -261,7 +307,14 @@ export async function synthesize(
   let spokenText = text;
   if (voice.code !== "en-IN") {
     try {
-      spokenText = await translateText(apiKey, text, voice.code);
+      const translated = await translateText(apiKey, text, voice.code);
+      if (numbersMatch(text, translated)) {
+        spokenText = translated;
+      } else {
+        // Numbers changed in translation: speak the original English text.
+        spokenText = text;
+        voice = ttsLanguage("en-IN");
+      }
     } catch (error) {
       console.warn("translate_failed", error instanceof Error ? error.message : String(error));
       spokenText = text;

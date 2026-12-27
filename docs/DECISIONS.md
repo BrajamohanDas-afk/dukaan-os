@@ -123,3 +123,7 @@ scripts/smoke.ts   Sarvam TTS -> STT -> chat tool call -> TTS, prints latency
 public/index.html  split-screen shell: voice panel + ledger/stock tables
 data/              SQLite file (gitignored)
 ```
+
+## ADR-009: Speech-to-text keyterms (audit C12)
+
+Checked Sarvam docs on 2026-12-28: `saaras:v4` supports `keyterms` on the REST speech-to-text API (`multipart/form-data`, JSON-encoded array in one `keyterms` field), up to 50 distinct terms and 64 characters each; older `keyterm`/`hotwords` fields are deprecated. Implementation: `handleUtterance` reads up to 50 distinct item and customer names from SQLite and sends them as the `keyterms` form field on every REST transcription request. Keyterms bias recognition; they do not guarantee a transcript. See docs.sarvam.ai keyterm prompting guide.

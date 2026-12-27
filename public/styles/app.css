@@ -754,6 +754,13 @@ main:focus {
   color: var(--warning);
 }
 
+.demo-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
 .ledger-error-btn {
   margin-left: auto;
   flex: none;
