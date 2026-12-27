@@ -1143,5 +1143,38 @@ for (const answer of ["haan", "nahi"]) {
 }
 console.log("Item 4 queued actions ok");
 
+// Item 5: do not say earlier actions were saved when one failed
+{
+  const item5Db = openDb(":memory:");
+  seedIfEmpty(item5Db);
+  addCreditEntry(item5Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+  configureMockTools("Ramesh ko 100 kg flour aur Suresh ko 1 kg sugar udhaar", "credit", [
+    {
+      name: "add_credit_entry",
+      arguments: JSON.stringify({
+        customer: "Ramesh",
+        items: [{ name: "Flour", qty: 100, unit: "kg" }],
+        total_rupees: 4200,
+        paid_rupees: 0,
+      }),
+    },
+    {
+      name: "add_credit_entry",
+      arguments: JSON.stringify({
+        customer: "Suresh",
+        items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+        total_rupees: 45,
+        paid_rupees: 0,
+      }),
+    },
+  ]);
+  const item5Reply = await handleUtterance(item5Db, "test-key", Buffer.from("fake-audio"), null, "i5");
+  assert.ok(item5Reply.confirmation.includes("Not enough Flour"), item5Reply.confirmation);
+  assert.ok(item5Reply.confirmation.includes("Suresh is a new customer"), item5Reply.confirmation);
+  assert.ok(!item5Reply.confirmation.includes("The earlier actions were saved"), item5Reply.confirmation);
+  item5Db.close();
+}
+console.log("Item 5 earlier-saved wording ok");
+
 db.close();
 console.log("agent check ok");

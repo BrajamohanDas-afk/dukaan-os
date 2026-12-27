@@ -1270,12 +1270,14 @@ export async function handleUtterance(
   let chatMs = 0;
   let dbMs = 0;
   let lastPending: ToolPending | null = null;
+  let lastWrote = false;
 
   const execute = (name: string, rawArgs: string): string => {
     const dbStart = performance.now();
     lastPending = null;
     const outcome = executeTool(db, name, rawArgs, transcript);
     dbMs = Math.round(performance.now() - dbStart);
+    lastWrote = outcome.wrote;
     if (outcome.wrote) wroteAny = true;
     if (outcome.pending !== undefined) lastPending = outcome.pending;
     return outcome.confirmation;
@@ -1291,7 +1293,11 @@ export async function handleUtterance(
     return true;
   };
 
-  const processToolCalls = (calls: PendingToolCall[], parts: string[]): void => {
+  const processToolCalls = (calls: PendingToolCall[], parts: string[], earlierAllSaved: boolean): void => {
+    let allSaved = earlierAllSaved;
+    const pushSavedNote = (): void => {
+      if (parts.length > 0 && allSaved) parts.push("The earlier actions were saved.");
+    };
     for (let index = 0; index < calls.length; index += 1) {
       const call = calls[index]!;
       const remaining = calls.slice(index + 1);
@@ -1308,7 +1314,7 @@ export async function handleUtterance(
             createdAt: Date.now(),
             ...(remaining.length > 0 ? { remaining } : {}),
           };
-          if (parts.length > 0) parts.push("The earlier actions were saved.");
+          pushSavedNote();
           parts.push(`This will set all ${stockCount} items in stock to 0. Say yes to clear or no to cancel.`);
           return;
         }
@@ -1322,11 +1328,12 @@ export async function handleUtterance(
             createdAt: Date.now(),
             ...(remaining.length > 0 ? { remaining } : {}),
           };
-          if (parts.length > 0) parts.push("The earlier actions were saved.");
+          pushSavedNote();
           parts.push(priceQuestion);
           return;
         }
         parts.push(execute(call.name, call.arguments));
+        allSaved = allSaved && lastWrote;
         if (rememberPending(call.name, call.arguments, remaining)) return;
       } else {
         const newCustomer = wantsNewCustomer(transcript)
@@ -1340,11 +1347,12 @@ export async function handleUtterance(
             createdAt: Date.now(),
             ...(remaining.length > 0 ? { remaining } : {}),
           };
-          if (parts.length > 0) parts.push("The earlier actions were saved.");
+          pushSavedNote();
           parts.push(`${newCustomer} is a new customer. Say yes to add them, or no to cancel.`);
           return;
         }
         parts.push(execute(call.name, call.arguments));
+        allSaved = allSaved && lastWrote;
         if (rememberPending(call.name, call.arguments, remaining)) return;
       }
     }
@@ -1362,7 +1370,7 @@ export async function handleUtterance(
     if (lastPending !== null) {
       rememberPending(name, rawArgs, remaining);
     } else if (remaining.length > 0) {
-      processToolCalls(remaining, parts);
+      processToolCalls(remaining, parts, lastWrote);
     }
     return parts;
   };
@@ -1404,7 +1412,7 @@ export async function handleUtterance(
         } else if (answer === "no") {
           session.pending = null;
           const parts = ["Cancelled."];
-          if (remaining.length > 0) processToolCalls(remaining, parts);
+          if (remaining.length > 0) processToolCalls(remaining, parts, false);
           confirmation = parts.join(" ");
           handled = true;
         } else if (answer === "ambiguous" || answer === "retry") {
@@ -1469,7 +1477,7 @@ export async function handleUtterance(
           arguments: call.function.arguments,
         }));
         const parts: string[] = [];
-        processToolCalls(calls, parts);
+        processToolCalls(calls, parts, true);
         if (parts.length > 0) confirmation = parts.join(" ");
       }
     }
