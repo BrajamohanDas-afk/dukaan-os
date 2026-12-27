@@ -314,12 +314,18 @@ type ToolPending =
   | { kind: "paid_amount" }
   | { kind: "customer_choice"; candidates: string[] };
 
+interface PendingToolCall {
+  name: string;
+  arguments: string;
+}
+
 interface PendingConfirmation {
   kind: "new_customer" | "clear_stock" | "price_change" | "customer_choice" | "paid_amount";
   name: string;
   rawArgs: string;
   createdAt: number;
   candidates?: string[];
+  remaining?: PendingToolCall[];
 }
 
 interface WriteOutcome {
@@ -1275,13 +1281,90 @@ export async function handleUtterance(
     return outcome.confirmation;
   };
 
-  const rememberPending = (name: string, rawArgs: string): boolean => {
+  const rememberPending = (name: string, rawArgs: string, remaining: PendingToolCall[] = []): boolean => {
     if (lastPending === null) return false;
     session.pending =
       lastPending.kind === "paid_amount"
         ? { kind: "paid_amount", name, rawArgs, createdAt: Date.now() }
         : { kind: "customer_choice", name, rawArgs, createdAt: Date.now(), candidates: lastPending.candidates };
+    if (remaining.length > 0) session.pending.remaining = remaining;
     return true;
+  };
+
+  const processToolCalls = (calls: PendingToolCall[], parts: string[]): void => {
+    for (let index = 0; index < calls.length; index += 1) {
+      const call = calls[index]!;
+      const remaining = calls.slice(index + 1);
+      tool = { name: call.name, arguments: call.arguments };
+      if (call.name === "clear_stock") {
+        const stockCount = getStock(db).length;
+        if (stockCount === 0) {
+          parts.push("Stock is already empty.");
+        } else {
+          session.pending = {
+            kind: "clear_stock",
+            name: call.name,
+            rawArgs: call.arguments,
+            createdAt: Date.now(),
+            ...(remaining.length > 0 ? { remaining } : {}),
+          };
+          if (parts.length > 0) parts.push("The earlier actions were saved.");
+          parts.push(`This will set all ${stockCount} items in stock to 0. Say yes to clear or no to cancel.`);
+          return;
+        }
+      } else if (call.name === "record_stock_in") {
+        const priceQuestion = stockInPricePrompt(db, call.arguments);
+        if (priceQuestion !== null) {
+          session.pending = {
+            kind: "price_change",
+            name: call.name,
+            rawArgs: call.arguments,
+            createdAt: Date.now(),
+            ...(remaining.length > 0 ? { remaining } : {}),
+          };
+          if (parts.length > 0) parts.push("The earlier actions were saved.");
+          parts.push(priceQuestion);
+          return;
+        }
+        parts.push(execute(call.name, call.arguments));
+        if (rememberPending(call.name, call.arguments, remaining)) return;
+      } else {
+        const newCustomer = wantsNewCustomer(transcript)
+          ? null
+          : newCustomerName(db, call.name, call.arguments);
+        if (newCustomer !== null) {
+          session.pending = {
+            kind: "new_customer",
+            name: call.name,
+            rawArgs: call.arguments,
+            createdAt: Date.now(),
+            ...(remaining.length > 0 ? { remaining } : {}),
+          };
+          if (parts.length > 0) parts.push("The earlier actions were saved.");
+          parts.push(`${newCustomer} is a new customer. Say yes to add them, or no to cancel.`);
+          return;
+        }
+        parts.push(execute(call.name, call.arguments));
+        if (rememberPending(call.name, call.arguments, remaining)) return;
+      }
+    }
+  };
+
+  const runConfirmedAction = (
+    name: string,
+    rawArgs: string,
+    remaining: PendingToolCall[],
+    initialParts: string[],
+  ): string[] => {
+    const parts = [...initialParts];
+    lastPending = null;
+    parts.push(execute(name, rawArgs));
+    if (lastPending !== null) {
+      rememberPending(name, rawArgs, remaining);
+    } else if (remaining.length > 0) {
+      processToolCalls(remaining, parts);
+    }
+    return parts;
   };
 
   if (transcript !== "") {
@@ -1291,14 +1374,14 @@ export async function handleUtterance(
 
     if (session.pending !== null) {
       const pending = session.pending;
+      const remaining = pending.remaining ?? [];
       if (pending.kind === "paid_amount") {
         const amount = parseRupeeAnswer(transcript);
         if (amount !== null) {
           const updated = withArgUpdate(pending.rawArgs, { new_paid_rupees: amount });
           session.pending = null;
           tool = { name: pending.name, arguments: updated };
-          confirmation = execute(pending.name, updated);
-          rememberPending(pending.name, updated);
+          confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
           handled = true;
         }
       } else if (pending.kind === "customer_choice") {
@@ -1307,8 +1390,7 @@ export async function handleUtterance(
           const updated = withArgUpdate(pending.rawArgs, { customer: resolved.name });
           session.pending = null;
           tool = { name: pending.name, arguments: updated };
-          confirmation = execute(pending.name, updated);
-          rememberPending(pending.name, updated);
+          confirmation = runConfirmedAction(pending.name, updated, remaining, []).join(" ");
           handled = true;
         }
       } else {
@@ -1317,12 +1399,13 @@ export async function handleUtterance(
           const confirmed = pending;
           session.pending = null;
           tool = { name: confirmed.name, arguments: confirmed.rawArgs };
-          confirmation = execute(confirmed.name, confirmed.rawArgs);
-          rememberPending(confirmed.name, confirmed.rawArgs);
+          confirmation = runConfirmedAction(confirmed.name, confirmed.rawArgs, remaining, []).join(" ");
           handled = true;
         } else if (answer === "no") {
           session.pending = null;
-          confirmation = "Cancelled.";
+          const parts = ["Cancelled."];
+          if (remaining.length > 0) processToolCalls(remaining, parts);
+          confirmation = parts.join(" ");
           handled = true;
         } else if (answer === "ambiguous" || answer === "retry") {
           // Keep the pending action; ask again instead of guessing.
@@ -1381,43 +1464,12 @@ export async function handleUtterance(
           20_000,
         )) as ChatResponse;
         chatMs = Math.round(performance.now() - chatStart);
-        const calls = chat.choices[0]?.message.tool_calls ?? [];
+        const calls = (chat.choices[0]?.message.tool_calls ?? []).map((call) => ({
+          name: call.function.name,
+          arguments: call.function.arguments,
+        }));
         const parts: string[] = [];
-        for (const call of calls) {
-          tool = { name: call.function.name, arguments: call.function.arguments };
-          if (call.function.name === "clear_stock") {
-            const stockCount = getStock(db).length;
-            if (stockCount === 0) {
-              parts.push("Stock is already empty.");
-            } else {
-              session.pending = { kind: "clear_stock", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
-              if (parts.length > 0) parts.push("The earlier actions were saved.");
-              parts.push(`This will set all ${stockCount} items in stock to 0. Say yes to clear or no to cancel.`);
-              break;
-            }
-          } else if (call.function.name === "record_stock_in") {
-            const priceQuestion = stockInPricePrompt(db, call.function.arguments);
-            if (priceQuestion !== null) {
-              session.pending = { kind: "price_change", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
-              if (parts.length > 0) parts.push("The earlier actions were saved.");
-              parts.push(priceQuestion);
-              break;
-            }
-            parts.push(execute(call.function.name, call.function.arguments));
-          } else {
-            const newCustomer = wantsNewCustomer(transcript)
-              ? null
-              : newCustomerName(db, call.function.name, call.function.arguments);
-            if (newCustomer !== null) {
-              session.pending = { kind: "new_customer", name: call.function.name, rawArgs: call.function.arguments, createdAt: Date.now() };
-              if (parts.length > 0) parts.push("The earlier actions were saved.");
-              parts.push(`${newCustomer} is a new customer. Say yes to add them, or no to cancel.`);
-              break;
-            }
-            parts.push(execute(call.function.name, call.function.arguments));
-            if (rememberPending(call.function.name, call.function.arguments)) break;
-          }
-        }
+        processToolCalls(calls, parts);
         if (parts.length > 0) confirmation = parts.join(" ");
       }
     }

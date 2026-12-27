@@ -1105,5 +1105,43 @@ for (const mode of ["sale-old", "sale-new", "payment-old", "payment-new"] as con
 }
 console.log("Item 3 follow-up questions ok");
 
+// Item 4: two actions keep the remaining action after a pending question
+for (const answer of ["haan", "nahi"]) {
+  const item4Db = openDb(":memory:");
+  seedIfEmpty(item4Db);
+  addCreditEntry(item4Db, { customer: "Ramesh", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+  configureMockTools("Suresh ko 1 kg sugar udhaar aur Ramesh ne 50 rupaye diye", "credit", [
+    {
+      name: "add_credit_entry",
+      arguments: JSON.stringify({
+        customer: "Suresh",
+        items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+        total_rupees: 45,
+        paid_rupees: 0,
+      }),
+    },
+    { name: "record_payment", arguments: JSON.stringify({ customer: "Ramesh", amount_rupees: 50 }) },
+  ]);
+  const item4Session = `i4-${answer}`;
+  let item4Reply = await handleUtterance(item4Db, "test-key", Buffer.from("fake-audio"), null, item4Session);
+  assert.ok(item4Reply.confirmation.includes("Suresh is a new customer"), `item4 prompt: ${item4Reply.confirmation}`);
+  assert.equal(findCustomerByName(item4Db, "Suresh"), null);
+  configureMock(answer, "chatter", null);
+  item4Reply = await handleUtterance(item4Db, "test-key", Buffer.from("fake-audio"), null, item4Session);
+  assert.equal(getUdhaarFor(item4Db, ["Ramesh"]).rows[0]?.balancePaise, 5000);
+  if (answer === "haan") {
+    assert.equal(getUdhaarFor(item4Db, ["Suresh"]).rows[0]?.balancePaise, 4500);
+    assert.equal(getStock(item4Db, "Sugar")[0]?.qty, 14);
+    assert.ok(item4Reply.confirmation.includes("Suresh's khata"), item4Reply.confirmation);
+    assert.ok(item4Reply.confirmation.includes("Ramesh paid ₹50"), item4Reply.confirmation);
+  } else {
+    assert.equal(findCustomerByName(item4Db, "Suresh"), null);
+    assert.equal(getStock(item4Db, "Sugar")[0]?.qty, 15);
+    assert.ok(item4Reply.confirmation.includes("Ramesh paid ₹50"), item4Reply.confirmation);
+  }
+  item4Db.close();
+}
+console.log("Item 4 queued actions ok");
+
 db.close();
 console.log("agent check ok");
