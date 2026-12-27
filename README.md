@@ -28,7 +28,7 @@ Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 | Layer | Choice |
 |---|---|
 | Runtime | Node.js 24, npm, TypeScript (strict), no runtime dependencies |
-| Data | SQLite via `node:sqlite`, file on the server (`data/dukaan.db`, resets on the free hosted demo), integer paise for money |
+| Data | SQLite via `node:sqlite`, local file `data/dukaan.db`, integer paise for money |
 | Speech in | Sarvam speech-to-text (code-mix mode, auto language detection) |
 | Routing | Sarvam decisions API (intent choice gate) |
 | Reasoning + tools | Sarvam chat completions with tool calling |
@@ -174,8 +174,7 @@ Audio is synthetic speech from the same text-to-speech helper, not recorded shop
 
 - **Synthetic-voice evaluation**: input audio is clean text-to-speech output, so accuracy and latency do not capture microphone noise, accents or real shop acoustics.
 - **Single shop**: one local ledger file, one language-independent catalog; no shops, staff or roles.
-- **SQLite on the server**: data lives in `data/dukaan.db` on whichever machine runs the server; no sync, backup or multi-device access.
-- **Hosted demo resets**: on Render's free plan the SQLite file is lost on every restart or spin-down; the hosted demo is for trying only, not permanent records. Use a paid persistent disk for real data.
+- **Local app**: the app runs locally and saves its data in `data/dukaan.db` (override with `DUKAAN_DB_PATH`); no sync, backup or multi-device access. `render.yaml` and `vercel.json` are optional deploy configuration only; no hosted site is currently running.
 - **Single shared PIN**: the server protects `/api/ledger` and `/api/voice` with one shop PIN (`DUKAAN_PIN`), not individual user accounts or roles; an overall daily voice cap is set by `DUKAAN_DAILY_VOICE_LIMIT`.
 - **Network failures**: Sarvam calls time out; speech-to-text and intent retry once, and voice output failure returns HTTP 200 with the text and `audio_failed: true` instead of failing the write. Chat errors still return HTTP 500 with a plain message logged on the server; there is no offline queue.
 - **Bookkeeping aid**: balances are a memory aid for the shopkeeper, not accounting or tax advice.

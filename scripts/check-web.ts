@@ -47,3 +47,19 @@ if (/\bCI workflow\b/i.test(readmeText)) {
   );
 }
 console.log("Item 8 README and workflow match ok");
+
+const appText = readFileSync(new URL("../public/app.html", import.meta.url), "utf8");
+const indexText = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+for (const [name, text] of [
+  ["public/app.html", appText],
+  ["public/index.html", indexText],
+  ["README.md", readmeText],
+] as const) {
+  assert.ok(!/hosted demo/i.test(text), `${name} must not mention Hosted demo`);
+  assert.ok(text.includes("data/dukaan.db"), `${name} must say data is saved in data/dukaan.db`);
+}
+assert.ok(
+  readmeText.includes("render.yaml") && readmeText.includes("vercel.json"),
+  "README must describe optional deploy config",
+);
+console.log("Item 9 local data notes ok");

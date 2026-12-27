@@ -103,7 +103,8 @@ try {
   const appPage = await fetch(`${base}/app`, { signal: AbortSignal.timeout(5000) });
   assert.equal(appPage.status, 200);
   const appHtml = await appPage.text();
-  assert.ok(appHtml.includes("Hosted demo: the khata resets when the server restarts"), "reset notice on /app");
+  assert.ok(appHtml.includes("data/dukaan.db"), "local data notice on /app");
+  assert.ok(!/hosted demo/i.test(appHtml), "no Hosted demo note on /app");
 
   // Auth basics.
   assert.equal(await status("/api/ledger"), 401);
