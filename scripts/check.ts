@@ -1436,6 +1436,40 @@ assert.throws(
 assert.equal(findItemStock(i1Db, "Cold Coffee")?.qty, 23);
 i1Db.close();
 
+// Item 2: correction total uses the unit price saved with the sale
+const i2Db = openDb(":memory:");
+seedIfEmpty(i2Db);
+addCreditEntry(i2Db, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 0,
+  rawUtterance: "2 kg rice 110",
+});
+setItemPrice(i2Db, "Rice", 10000);
+const i2Fix = correctLastEntry(i2Db, {
+  customer: "Ramesh",
+  newItems: [{ name: "Rice", qty: 1, unit: "kg" }],
+  rawUtterance: "rice 1 kg",
+});
+assert.equal(i2Fix.totalPaise, 5500);
+assert.equal(i2Fix.balancePaise, 5500);
+const i2Saved = i2Db
+  .prepare(
+    `SELECT ei.unit_price_paise AS unit_price
+       FROM entry_items ei JOIN items i ON i.id = ei.item_id
+      WHERE ei.entry_id = ? AND i.name = 'Rice'`,
+  )
+  .get(i2Fix.newEntryId) as unknown as { unit_price: number };
+assert.equal(i2Saved.unit_price, 5500);
+const i2Add = correctLastEntry(i2Db, {
+  customer: "Ramesh",
+  newItems: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  rawUtterance: "sugar bhi add karo",
+});
+assert.equal(i2Add.totalPaise, 10000);
+i2Db.close();
+
 console.log("wave B ledger fixes ok");
 console.log("wave A ledger fixes ok");
 console.log("unit and product fixes ok");

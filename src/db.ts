@@ -1223,22 +1223,42 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
     } else {
       const oldItems = db
         .prepare(
-          `SELECT ei.item_id AS item_id, ei.qty AS qty, ei.unit AS unit, i.name AS name
+          `SELECT ei.item_id AS item_id,
+                  ei.qty AS qty,
+                  ei.unit AS unit,
+                  ei.unit_price_paise AS unit_price_paise,
+                  i.name AS name,
+                  i.price_paise AS catalog_price
              FROM entry_items ei
              JOIN items i ON i.id = ei.item_id
             WHERE ei.entry_id = ?
             ORDER BY ei.id ASC`,
         )
-        .all(original.id) as unknown as { item_id: number; qty: number; unit: string; name: string }[];
+        .all(original.id) as unknown as {
+        item_id: number;
+        qty: number;
+        unit: string;
+        unit_price_paise: number | null;
+        name: string;
+        catalog_price: number;
+      }[];
       const oldQty = new Map<number, number>();
+      const oldValue = new Map<number, number>();
+      const oldUnitPrice = new Map<number, number>();
       for (const oldItem of oldItems) {
+        const unitPrice = oldItem.unit_price_paise !== null ? oldItem.unit_price_paise : oldItem.catalog_price;
         oldQty.set(oldItem.item_id, (oldQty.get(oldItem.item_id) ?? 0) + oldItem.qty);
+        oldValue.set(oldItem.item_id, (oldValue.get(oldItem.item_id) ?? 0) + oldItem.qty * unitPrice);
+        oldUnitPrice.set(oldItem.item_id, unitPrice);
       }
-      const effective = new Map<number, { row: ItemRow; qty: number }>();
+      for (const [itemId, qty] of oldQty) {
+        oldUnitPrice.set(itemId, oldQty.get(itemId)! > 0 ? Math.round((oldValue.get(itemId) ?? 0) / qty) : 0);
+      }
+      const effective = new Map<number, { row: ItemRow; qty: number; unitPricePaise: number }>();
       for (const [itemId, qty] of oldQty) {
         const row = db.prepare("SELECT * FROM items WHERE id = ?").get(itemId) as ItemRow | undefined;
         if (row === undefined) throw new Error("unknown_product:" + itemId);
-        effective.set(itemId, { row, qty });
+        effective.set(itemId, { row, qty, unitPricePaise: oldUnitPrice.get(itemId) ?? row.price_paise });
       }
       const touchedIds = new Set<number>();
       for (const removeName of input.removeItems ?? []) {
@@ -1252,7 +1272,8 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
         const row = findItem(db, newItem.name);
         if (!row) throw new Error("unknown_product:" + newItem.name);
         const qty = itemQty(row, newItem.qty, newItem.unit);
-        effective.set(row.id, { row, qty });
+        const existing = effective.get(row.id);
+        effective.set(row.id, { row, qty, unitPricePaise: existing !== undefined ? existing.unitPricePaise : row.price_paise });
         touchedIds.add(row.id);
       }
       let delta = 0;
@@ -1260,7 +1281,10 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
         const newLine = effective.get(itemId);
         const row =
           newLine?.row ?? (db.prepare("SELECT * FROM items WHERE id = ?").get(itemId) as unknown as ItemRow);
-        delta += Math.round((newLine?.qty ?? 0) * row.price_paise) - Math.round((oldQty.get(itemId) ?? 0) * row.price_paise);
+        const oldLineQty = oldQty.get(itemId) ?? 0;
+        const oldPrice = oldUnitPrice.get(itemId) ?? row.price_paise;
+        const newPrice = newLine !== undefined ? newLine.unitPricePaise : oldPrice;
+        delta += Math.round((newLine?.qty ?? 0) * newPrice) - Math.round(oldLineQty * oldPrice);
       }
       let total: number;
       if (input.newTotalPaise !== undefined) {
@@ -1309,7 +1333,7 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
             itemId,
             newLineQty,
             row.unit,
-            row.price_paise,
+            newLine.unitPricePaise,
           );
         }
       }
