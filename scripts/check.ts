@@ -1394,6 +1394,48 @@ assert.equal(c5Second.balancePaise, 2000);
 assert.equal((c5Db.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 1);
 c5Db.close();
 
+// Item 1: singular and plural count units match; bottle is not a box
+const i1Db = openDb(":memory:");
+seedIfEmpty(i1Db);
+assert.equal(convertQty(1, "bottles", "bottle"), 1);
+assert.equal(convertQty(1, "boxes", "box"), 1);
+assert.equal(convertQty(1, "bags", "bag"), 1);
+assert.equal(convertQty(1, "bottle", "box"), null);
+assert.equal(convertQty(1, "bag", "box"), null);
+const i1Stock = recordStockIn(i1Db, {
+  item: "Cold Coffee",
+  qty: 24,
+  unit: "bottles",
+  unitPricePaise: 3000,
+  priceUnit: "bottle",
+  rawUtterance: "24 bottles",
+});
+assert.deepEqual({ ...i1Stock }, { name: "Cold Coffee", unit: "bottle", qty: 24, pricePaise: 3000 });
+assert.equal(catalogTotal(i1Db, [{ name: "Cold Coffee", qty: 1, unit: "bottle" }]), 3000);
+assert.equal(catalogTotal(i1Db, [{ name: "Cold Coffee", qty: 1, unit: "bottles" }]), 3000);
+const i1Sale = addCreditEntry(i1Db, {
+  customer: "Ramesh",
+  items: [{ name: "Cold Coffee", qty: 1, unit: "bottle" }],
+  totalPaise: 3000,
+  paidPaise: 0,
+  rawUtterance: "1 bottle",
+});
+assert.equal(i1Sale.balancePaise, 3000);
+assert.equal(findItemStock(i1Db, "Cold Coffee")?.qty, 23);
+assert.throws(
+  () =>
+    addCreditEntry(i1Db, {
+      customer: "Ramesh",
+      items: [{ name: "Cold Coffee", qty: 1, unit: "box" }],
+      totalPaise: 3000,
+      paidPaise: 0,
+      rawUtterance: "1 box",
+    }),
+  /unit_mismatch:Cold Coffee:bottle:box/,
+);
+assert.equal(findItemStock(i1Db, "Cold Coffee")?.qty, 23);
+i1Db.close();
+
 console.log("wave B ledger fixes ok");
 console.log("wave A ledger fixes ok");
 console.log("unit and product fixes ok");

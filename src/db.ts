@@ -495,6 +495,8 @@ interface UnitSpec {
   dimension: UnitDimension;
   factor: number;
   phrase?: boolean;
+  family?: string;
+  storage?: string;
 }
 
 const UNIT_SPECS: Record<string, UnitSpec> = {
@@ -585,6 +587,12 @@ const UNIT_SPECS: Record<string, UnitSpec> = {
   dozen: { dimension: "count", factor: 12 },
   dz: { dimension: "count", factor: 12 },
   "aadha dozen": { dimension: "count", factor: 6, phrase: true },
+  bottle: { dimension: "count", factor: 1, family: "bottle", storage: "bottle" },
+  bottles: { dimension: "count", factor: 1, family: "bottle", storage: "bottle" },
+  box: { dimension: "count", factor: 1, family: "box", storage: "box" },
+  boxes: { dimension: "count", factor: 1, family: "box", storage: "box" },
+  bag: { dimension: "count", factor: 1, family: "bag", storage: "bag" },
+  bags: { dimension: "count", factor: 1, family: "bag", storage: "bag" },
 };
 
 function roundQty(value: number): number {
@@ -599,6 +607,7 @@ export function convertQty(qty: number, fromUnit: string, toUnit: string): numbe
   const toSpec = UNIT_SPECS[to];
   if (fromSpec === undefined || toSpec === undefined) return null;
   if (fromSpec.dimension !== toSpec.dimension) return null;
+  if ((fromSpec.family ?? null) !== (toSpec.family ?? null)) return null;
   let factor = fromSpec.factor;
   if (fromSpec.phrase === true) {
     if (Math.abs(qty - fromSpec.factor) < 1e-9) {
@@ -1017,6 +1026,7 @@ function storageUnitFor(spokenUnit: string): string {
   if (spec === undefined) return spokenUnit.trim();
   if (spec.dimension === "mass") return "kg";
   if (spec.dimension === "volume") return "litre";
+  if (spec.storage !== undefined) return spec.storage;
   return "piece";
 }
 
