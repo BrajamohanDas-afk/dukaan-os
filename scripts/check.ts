@@ -3,6 +3,7 @@ import {
   addCreditEntry,
   adjustStock,
   catalogTotal,
+  clearStock,
   correctLastEntry,
   customerKey,
   findCustomerByName,
@@ -13,11 +14,13 @@ import {
   getStockFor,
   getUdhaar,
   getUdhaarFor,
+  lastEntryContext,
   ledgerSnapshot,
   openDb,
   recordPayment,
   recordStockIn,
   seedIfEmpty,
+  setItemPrice,
 } from "../src/db.ts";
 
 const db = openDb(":memory:");
@@ -665,6 +668,150 @@ assert.deepEqual(ledgerSnapshot(emptySnapDb), {
   },
 });
 emptySnapDb.close();
+
+// cross-script customer keys and lookups across all supported Indic scripts
+assert.equal(customerKey("ரமேஷ்"), "ramesh");
+assert.equal(customerKey("రమేష్"), "ramesh");
+assert.equal(customerKey("রমেশ"), "ramesh");
+assert.equal(customerKey("ರಮೇಶ"), "ramesh");
+assert.equal(customerKey("രമേഷ്"), "ramesh");
+assert.equal(customerKey("રમેશ"), "ramesh");
+assert.equal(customerKey("ରମେଶ"), "ramesh");
+assert.equal(customerKey("ਰਮੇਸ਼"), "ramesh");
+assert.equal(customerKey("சுனிதா"), "cunita");
+assert.equal(customerKey("रमेश कुमार"), customerKey("Ramesh Kumar"));
+assert.equal(customerKey("रमेश कुमार"), "rameshkumar");
+
+const crossDb = openDb(":memory:");
+seedIfEmpty(crossDb);
+addCreditEntry(crossDb, {
+  customer: "रमेश",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const rameshCustomer = findCustomerByName(crossDb, "रमेश");
+assert.ok(rameshCustomer);
+assert.equal(rameshCustomer.name, "रमेश");
+for (const variant of ["ரமேஷ்", "రమేష్", "রমেশ", "ರಮೇಶ", "രമേഷ്", "રમેશ", "ରମେଶ", "ਰਮੇਸ਼", "Ramesh"]) {
+  const match = findCustomerByName(crossDb, variant);
+  assert.ok(match, "expected cross-script match for " + variant);
+  assert.equal(match.id, rameshCustomer.id);
+  assert.equal(match.name, "रमेश");
+}
+const countAfterRamesh = crossDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+assert.equal(countAfterRamesh.n, 1);
+
+addCreditEntry(crossDb, {
+  customer: "सुनीता",
+  items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  totalPaise: 4500,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const tamilSunita = findCustomerByName(crossDb, "சுனிதா");
+assert.ok(tamilSunita);
+assert.equal(tamilSunita.name, "सुनीता");
+assert.notEqual(tamilSunita.id, rameshCustomer.id);
+
+addCreditEntry(crossDb, {
+  customer: "रमेश कुमार",
+  items: [],
+  totalPaise: 1000,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+const kumarCustomer = findCustomerByName(crossDb, "Ramesh Kumar");
+assert.ok(kumarCustomer);
+assert.equal(kumarCustomer.name, "रमेश कुमार");
+assert.notEqual(kumarCustomer.id, rameshCustomer.id);
+assert.equal(findCustomerByName(crossDb, "रमेश कुमार")?.id, kumarCustomer.id);
+const countAfterKumar = crossDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+assert.equal(countAfterKumar.n, 3);
+crossDb.close();
+
+// setItemPrice updates price without moving stock
+const priceDb = openDb(":memory:");
+seedIfEmpty(priceDb);
+const sugarBefore = findItemStock(priceDb, "Sugar");
+assert.ok(sugarBefore);
+assert.deepEqual(setItemPrice(priceDb, "Sugar", 4800), {
+  name: "Sugar",
+  unit: "kg",
+  qty: sugarBefore.qty,
+  pricePaise: 4800,
+});
+const sugarAfter = findItemStock(priceDb, "Sugar");
+assert.equal(sugarAfter?.price_paise, 4800);
+assert.equal(sugarAfter?.qty, sugarBefore.qty);
+const priceMovementCount = priceDb.prepare("SELECT COUNT(*) AS n FROM stock_movements").get() as unknown as { n: number };
+assert.equal(priceMovementCount.n, 0);
+assert.throws(() => setItemPrice(priceDb, "unicorn", 1000), /unknown_product:unicorn/);
+assert.throws(() => setItemPrice(priceDb, "Sugar", 0), /bad_args/);
+assert.throws(() => setItemPrice(priceDb, "Sugar", 1.5), /bad_args/);
+priceDb.close();
+
+// clearStock zeroes every item and writes negative movements for non-zero stock
+const clearDb = openDb(":memory:");
+seedIfEmpty(clearDb);
+const clearBefore = clearDb
+  .prepare("SELECT id, stock_qty FROM items ORDER BY id ASC")
+  .all() as unknown as { id: number; stock_qty: number }[];
+assert.ok(clearBefore.length > 0);
+const cleared = clearStock(clearDb, "diwali stock check");
+assert.equal(cleared.count, clearBefore.length);
+const clearAfter = clearDb
+  .prepare("SELECT id, stock_qty FROM items ORDER BY id ASC")
+  .all() as unknown as { id: number; stock_qty: number }[];
+assert.equal(clearAfter.length, clearBefore.length);
+for (const row of clearAfter) assert.equal(row.stock_qty, 0);
+const clearMovements = clearDb
+  .prepare("SELECT item_id, delta_qty, reason FROM stock_movements ORDER BY id ASC")
+  .all() as unknown as { item_id: number; delta_qty: number; reason: string }[];
+const nonZeroBefore = clearBefore.filter((row) => row.stock_qty !== 0);
+assert.equal(clearMovements.length, nonZeroBefore.length);
+for (const movement of clearMovements) {
+  const original = clearBefore.find((row) => row.id === movement.item_id);
+  assert.ok(original);
+  assert.equal(movement.delta_qty, -original.stock_qty);
+  assert.ok(movement.delta_qty < 0);
+  assert.equal(movement.reason, "diwali stock check");
+}
+assert.equal(findItemStock(clearDb, "Flour")?.qty, 0);
+assert.equal(clearStock(clearDb, "again").count, clearBefore.length);
+const movementCountAfterSecond = clearDb.prepare("SELECT COUNT(*) AS n FROM stock_movements").get() as unknown as { n: number };
+assert.equal(movementCountAfterSecond.n, nonZeroBefore.length);
+clearDb.close();
+
+// lastEntryContext reports the latest active entry with aggregated item text
+const ctxDb = openDb(":memory:");
+assert.equal(lastEntryContext(ctxDb), null);
+seedIfEmpty(ctxDb);
+addCreditEntry(ctxDb, {
+  customer: "रमेश",
+  items: [
+    { name: "Flour", qty: 2, unit: "kg" },
+    { name: "Sugar", qty: 1, unit: "kg" },
+  ],
+  totalPaise: 9000,
+  paidPaise: 0,
+  rawUtterance: "test",
+});
+assert.deepEqual(lastEntryContext(ctxDb), {
+  customer: "रमेश",
+  kind: "credit",
+  amountPaise: 9000,
+  items: "Flour 2 kg, Sugar 1 kg",
+});
+recordPayment(ctxDb, "रमेश", 1000, "test");
+assert.deepEqual(lastEntryContext(ctxDb), {
+  customer: "रमेश",
+  kind: "payment",
+  amountPaise: 1000,
+  items: "",
+});
+ctxDb.close();
 
 console.log("ledger check ok");
 db.close();

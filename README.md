@@ -17,6 +17,8 @@ Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 - **Response language selector**: the UI picker sends an explicit output language, while Auto follows the detected transcript language and keeps the last resolved language for short follow-ups.
 - **New-customer confirmation**: a sale or payment for an unknown customer becomes a spoken yes/no question; nothing is written until confirmed.
 - **Unknown-product refusal**: sales never auto-create catalog items; the confirmation tells the shopkeeper to add stock first.
+- **Follow-up context**: the latest active entry is passed to the model so "in that also add 1 kg rice" lands on the same customer instead of asking for a new one.
+- **Customer-name guard**: sentence-like or catalog-item customer strings are rejected, and the same customer matches across scripts (Devanagari, Tamil, Telugu, Bengali, Kannada, Malayalam, Gujarati, Odia, Gurmukhi, Latin).
 - **Daily summary**: today's entries, udhaar added and cash received.
 - **Multilingual confirmations (11 response languages)**: the detected transcript language selects the translation and voice-output language (Hindi, English, Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia), with an English fallback.
 - **Decisions-API intent gate and idempotency**: chatter is skipped, summary requests are answered directly, other intents go to chat tool calling, and duplicate write utterances within 10 seconds are suppressed.
@@ -67,7 +69,9 @@ The chat model only chooses a tool and supplies arguments; every confirmation is
 | `get_customer_ledger` | `customer` | Customer balance and recent entries |
 | `get_stock` | optional `item` | One item's stock and price, or all items |
 | `record_stock_in` | `item`, `qty`, `unit`, optional `unit_price_paise` | Add stock; creates a new product when missing |
-| `adjust_stock` | `item`, `delta_qty`, `reason` | Adjust stock (negative delta reduces); rejects negative stock |
+| `adjust_stock` | `item`, `delta_qty`, `reason` | Adjust stock (negative delta reduces); rejects negative stock and zero deltas |
+| `set_item_price` | `item`, `unit_price_paise` | Change the selling price per unit without touching stock |
+| `clear_stock` | `reason` | Set every item's quantity to 0 after a spoken confirmation |
 | `get_daily_summary` | none | Today's entry count, udhaar added and cash received |
 
 ## Data model and money

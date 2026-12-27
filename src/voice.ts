@@ -214,10 +214,10 @@ function nativeScriptLanguage(transcript: string): ResponseLanguageCode | null {
 // Function/verb markers only: Hindi nouns such as khata/udhaar/hisaab and English
 // verbs such as add/purchase must not flip an English sentence to hi-IN.
 const HINGLISH_MARKERS: Readonly<Record<string, true>> = {
-  ke: true, ki: true, ka: true, ko: true, mein: true, me: true, se: true, aur: true,
-  hai: true, hain: true, ho: true, hua: true, hui: true, nahi: true, nahin: true,
-  na: true, haan: true, ji: true, karo: true, kar: true, karna: true, kardo: true,
-  likh: true, likho: true, likhna: true, do: true, de: true, deo: true, diya: true,
+  ke: true, ki: true, ka: true, ko: true, mein: true, se: true, aur: true,
+  hai: true, hain: true, hua: true, hui: true, nahi: true, nahin: true,
+  haan: true, ji: true, karo: true, kar: true, karna: true, kardo: true,
+  likh: true, likho: true, likhna: true, de: true, deo: true, diya: true,
   diye: true, dii: true, dijiye: true, batao: true, bata: true, bataiye: true,
   kitna: true, kitne: true, kitni: true, kahan: true, bacha: true, bache: true,
   chahiye: true, lao: true, laao: true, daal: true, daalo: true, jod: true,
@@ -239,11 +239,11 @@ export function resolveResponseLanguage(
   const stickySupported = isResponseLanguage(stickyCode);
   if (trimmed.length === 0) return stickySupported ? stickyCode : "en-IN";
 
-  const short = trimmed.length <= 14 || trimmed.split(/\s+/).length <= 2;
-  if (short && stickySupported) return stickyCode;
-
   const native = nativeScriptLanguage(trimmed);
   if (native !== null) return native;
+
+  const short = trimmed.length <= 14 || trimmed.split(/\s+/).length <= 2;
+  if (short && stickySupported) return stickyCode;
 
   const words = trimmed.toLowerCase().match(/[a-z]+/g) ?? [];
   for (const word of words) {

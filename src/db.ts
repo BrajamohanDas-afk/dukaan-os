@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import Sanscript from "@indic-transliteration/sanscript";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS customers (
@@ -442,6 +443,13 @@ export interface DailySummary {
   paymentsPaise: number;
 }
 
+export interface LastEntryContext {
+  customer: string | null;
+  kind: string;
+  amountPaise: number;
+  items: string;
+}
+
 interface ItemRow {
   id: number;
   name: string;
@@ -455,146 +463,84 @@ function normName(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-const DEVANAGARI_CONSONANTS: Record<string, string> = {
-  "क": "k",
-  "ख": "kh",
-  "ग": "g",
-  "घ": "gh",
-  "ङ": "ng",
-  "च": "ch",
-  "छ": "chh",
-  "ज": "j",
-  "झ": "jh",
-  "ञ": "ny",
-  "ट": "t",
-  "ठ": "th",
-  "ड": "d",
-  "ढ": "dh",
-  "ण": "n",
-  "त": "t",
-  "थ": "th",
-  "द": "d",
-  "ध": "dh",
-  "न": "n",
-  "प": "p",
-  "फ": "ph",
-  "ब": "b",
-  "भ": "bh",
-  "म": "m",
-  "य": "y",
-  "र": "r",
-  "ल": "l",
-  "व": "v",
-  "श": "sh",
-  "ष": "sh",
-  "स": "s",
-  "ह": "h",
-  "\u0958": "q",
-  "\u0959": "kh",
-  "\u095A": "gh",
-  "\u095B": "z",
-  "\u095C": "r",
-  "\u095D": "rh",
-  "\u095E": "f",
-  "\u095F": "y",
-  "क\u093C": "q",
-  "ख\u093C": "kh",
-  "ग\u093C": "gh",
-  "ज\u093C": "z",
-  "ड\u093C": "r",
-  "ढ\u093C": "rh",
-  "फ\u093C": "f",
-  "य\u093C": "y",
+interface IndicScriptRange {
+  start: number;
+  end: number;
+  scheme: string;
+}
+
+const INDIC_SCRIPT_RANGES: IndicScriptRange[] = [
+  { start: 0x0900, end: 0x097f, scheme: "devanagari" },
+  { start: 0x0980, end: 0x09ff, scheme: "bengali" },
+  { start: 0x0a00, end: 0x0a7f, scheme: "gurmukhi" },
+  { start: 0x0a80, end: 0x0aff, scheme: "gujarati" },
+  { start: 0x0b00, end: 0x0b7f, scheme: "oriya" },
+  { start: 0x0b80, end: 0x0bff, scheme: "tamil" },
+  { start: 0x0c00, end: 0x0c7f, scheme: "telugu" },
+  { start: 0x0c80, end: 0x0cff, scheme: "kannada" },
+  { start: 0x0d00, end: 0x0d7f, scheme: "malayalam" },
+];
+
+function scriptSchemeFor(codePoint: number): string | undefined {
+  const match = INDIC_SCRIPT_RANGES.find((range) => codePoint >= range.start && codePoint <= range.end);
+  return match?.scheme;
+}
+
+const IAST_FOLD: Record<string, string> = {
+  "ā": "a",
+  "ī": "i",
+  "ū": "u",
+  "ē": "e",
+  "ō": "o",
+  "ś": "sh",
+  "ṣ": "sh",
+  "ṭ": "t",
+  "ḍ": "d",
+  "ṇ": "n",
+  "ṅ": "n",
+  "ñ": "n",
+  "ṉ": "n",
+  "ṛ": "r",
+  "ṝ": "r",
+  "ḷ": "l",
+  "ṃ": "m",
+  "ḥ": "h",
 };
 
-const DEVANAGARI_VOWEL_SIGNS: Record<string, string> = {
-  "ा": "a",
-  "ि": "i",
-  "ी": "i",
-  "ु": "u",
-  "ू": "u",
-  "ृ": "ri",
-  "े": "e",
-  "ै": "ai",
-  "ो": "o",
-  "ौ": "au",
-};
-
-const DEVANAGARI_INDEPENDENT_VOWELS: Record<string, string> = {
-  "अ": "a",
-  "आ": "a",
-  "इ": "i",
-  "ई": "i",
-  "उ": "u",
-  "ऊ": "u",
-  "ऋ": "ri",
-  "ए": "e",
-  "ऐ": "ai",
-  "ओ": "o",
-  "औ": "au",
-};
-
-function transliterateDevanagari(value: string): string {
-  const chars = Array.from(value);
-  let out = "";
-  let lastInherentA = false;
-  const finalizeWord = (): void => {
-    if (lastInherentA) {
-      out = out.slice(0, -1);
-      lastInherentA = false;
-    }
-  };
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i] ?? "";
-    const nextChar = chars[i + 1];
-    const nuktaKey = nextChar === "\u093C" ? ch + "\u093C" : undefined;
-    const consonant = nuktaKey !== undefined ? DEVANAGARI_CONSONANTS[nuktaKey] : DEVANAGARI_CONSONANTS[ch];
-    if (consonant !== undefined) {
-      if (nuktaKey !== undefined) i += 1;
-      out += consonant;
-      lastInherentA = false;
-      const next = chars[i + 1];
-      const followedByVowelSign = next !== undefined && DEVANAGARI_VOWEL_SIGNS[next] !== undefined;
-      if (next === "\u094D" || followedByVowelSign) {
-        // Virama or vowel sign supplies or replaces the inherent vowel.
-      } else {
-        out += "a";
-        lastInherentA = true;
-      }
-      continue;
-    }
-    if (ch === "\u094D" || ch === "\u093C") {
-      lastInherentA = false;
-      continue;
-    }
-    const vowelSign = DEVANAGARI_VOWEL_SIGNS[ch];
-    if (vowelSign !== undefined) {
-      out += vowelSign;
-      lastInherentA = false;
-      continue;
-    }
-    const independentVowel = DEVANAGARI_INDEPENDENT_VOWELS[ch];
-    if (independentVowel !== undefined) {
-      out += independentVowel;
-      lastInherentA = false;
-      continue;
-    }
-    if (ch === "\u0902" || ch === "\u0901") {
-      out += "n";
-      lastInherentA = false;
-      continue;
-    }
-    finalizeWord();
-    if (/[A-Za-z0-9]/.test(ch)) out += ch;
+function foldIast(word: string): string {
+  const withoutFinalSchwa = word.endsWith("a") ? word.slice(0, -1) : word;
+  let out = withoutFinalSchwa;
+  for (const [from, to] of Object.entries(IAST_FOLD)) {
+    out = out.split(from).join(to);
   }
-  finalizeWord();
-  return out;
+  return out.normalize("NFD").replace(/\p{M}/gu, "");
 }
 
 export function customerKey(name: string): string {
-  return transliterateDevanagari(name)
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, "");
+  let out = "";
+  let run = "";
+  let runScheme: string | undefined;
+  const flush = (): void => {
+    if (run !== "" && runScheme !== undefined) {
+      out += foldIast(Sanscript.t(run, runScheme, "iast"));
+    }
+    run = "";
+    runScheme = undefined;
+  };
+  for (const ch of name) {
+    const codePoint = ch.codePointAt(0);
+    const scheme = codePoint === undefined ? undefined : scriptSchemeFor(codePoint);
+    if (scheme !== undefined) {
+      if (runScheme !== undefined && runScheme !== scheme) flush();
+      run += ch;
+      runScheme = scheme;
+      continue;
+    }
+    flush();
+    if (/[A-Za-z0-9]/.test(ch)) out += ch;
+  }
+  flush();
+  return out.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
 function phoneticKey(key: string): string {
@@ -609,7 +555,8 @@ function phoneticKey(key: string): string {
     .replace(/aa/g, "a")
     .replace(/w/g, "v")
     .replace(/(.)\1+/g, "$1")
-    .replace(/a$/, "");
+    .replace(/a$/, "")
+    .replace(/c/g, "s");
 }
 
 export function seedIfEmpty(db: DatabaseSync): void {
@@ -837,6 +784,35 @@ export function adjustStock(db: DatabaseSync, item: string, deltaQty: number, re
   }
 }
 
+export function setItemPrice(db: DatabaseSync, item: string, unitPricePaise: number): StockResult {
+  const row = findItem(db, item);
+  if (!row) throw new Error("unknown_product:" + item);
+  if (!Number.isInteger(unitPricePaise) || unitPricePaise <= 0) throw new Error("bad_args");
+  db.prepare("UPDATE items SET price_paise = ? WHERE id = ?").run(unitPricePaise, row.id);
+  return { name: row.name, unit: row.unit, qty: row.stock_qty, pricePaise: unitPricePaise };
+}
+
+export function clearStock(db: DatabaseSync, reason: string): { count: number } {
+  db.exec("BEGIN");
+  try {
+    const rows = db.prepare("SELECT id, stock_qty FROM items ORDER BY id ASC").all() as unknown as {
+      id: number;
+      stock_qty: number;
+    }[];
+    const insertMovement = db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)");
+    const zeroStock = db.prepare("UPDATE items SET stock_qty = 0 WHERE id = ?");
+    for (const row of rows) {
+      if (row.stock_qty !== 0) insertMovement.run(row.id, -row.stock_qty, reason);
+      zeroStock.run(row.id);
+    }
+    db.exec("COMMIT");
+    return { count: rows.length };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 interface EntryRow {
   id: number;
   customer_id: number | null;
@@ -986,6 +962,34 @@ export function getCustomerLedger(db: DatabaseSync, customer: string): CustomerL
       date: row.created_at,
     })),
   };
+}
+
+export function lastEntryContext(db: DatabaseSync): LastEntryContext | null {
+  const entry = db
+    .prepare(
+      `SELECT e.id AS id,
+              c.name AS customer,
+              e.kind AS kind,
+              e.amount_paise AS amount_paise
+         FROM entries e
+         LEFT JOIN customers c ON c.id = e.customer_id
+        WHERE e.status = 'active'
+        ORDER BY e.id DESC
+        LIMIT 1`,
+    )
+    .get() as unknown as { id: number; customer: string | null; kind: string; amount_paise: number } | undefined;
+  if (!entry) return null;
+  const itemRows = db
+    .prepare(
+      `SELECT i.name AS name, ei.qty AS qty, ei.unit AS unit
+         FROM entry_items ei
+         JOIN items i ON i.id = ei.item_id
+        WHERE ei.entry_id = ?
+        ORDER BY ei.id ASC`,
+    )
+    .all(entry.id) as unknown as { name: string; qty: number; unit: string }[];
+  const items = itemRows.map((row) => `${row.name} ${row.qty} ${row.unit}`).join(", ");
+  return { customer: entry.customer, kind: entry.kind, amountPaise: entry.amount_paise, items };
 }
 
 export function getDailySummary(db: DatabaseSync): DailySummary {
