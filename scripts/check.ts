@@ -1435,6 +1435,7 @@ assert.throws(
 );
 assert.equal(findItemStock(i1Db, "Cold Coffee")?.qty, 23);
 i1Db.close();
+console.log("Item 1 singular/plural count units ok");
 
 // Item 2: correction total uses the unit price saved with the sale
 const i2Db = openDb(":memory:");
@@ -1469,6 +1470,7 @@ const i2Add = correctLastEntry(i2Db, {
 });
 assert.equal(i2Add.totalPaise, 10000);
 i2Db.close();
+console.log("Item 2 saved sale unit price correction ok");
 
 // Item 6: ignore honorifics when matching a customer, except when they are the whole name
 const i6Db = openDb(":memory:");
