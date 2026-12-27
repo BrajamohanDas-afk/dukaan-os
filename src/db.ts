@@ -760,8 +760,24 @@ export type CustomerMatch =
   | { kind: "phonetic"; customer: CustomerRow }
   | { kind: "multiple"; customers: CustomerRow[] };
 
+const HONORIFIC_WORDS = new Set(["bhai", "ji", "bhaiya", "didi", "भाई", "जी", "भैया", "दीदी"]);
+
+function isHonorificWord(word: string): boolean {
+  const cleaned = word.trim().replace(/[^\p{L}\p{M}]/gu, "");
+  if (cleaned === "") return false;
+  if (HONORIFIC_WORDS.has(cleaned)) return true;
+  return ["bhai", "ji", "bhaiya", "didi"].includes(customerKey(cleaned));
+}
+
+export function stripCustomerHonorifics(name: string): string {
+  const words = name.trim().split(/\s+/).filter((word) => word !== "");
+  if (words.length === 0) return name.trim();
+  const kept = words.filter((word) => !isHonorificWord(word));
+  return kept.length > 0 ? kept.join(" ") : words.join(" ");
+}
+
 function customerWordKeys(name: string): string[] {
-  return name
+  return stripCustomerHonorifics(name)
     .trim()
     .split(/\s+/)
     .map((part) => customerKey(part))
@@ -779,25 +795,28 @@ function nameStartsWithWords(savedName: string, spokenWords: string[]): boolean 
 
 export function matchCustomers(db: DatabaseSync, name: string): CustomerMatch {
   const rows = db.prepare("SELECT id, name FROM customers ORDER BY id ASC").all() as unknown as CustomerRow[];
-  const key = customerKey(name);
+  const cleanedName = stripCustomerHonorifics(name);
+  const key = customerKey(cleanedName);
   if (key === "") {
-    const plain = normName(name);
+    const plain = normName(cleanedName);
     if (plain === "") return { kind: "none" };
-    const exactPlain = rows.filter((row) => normName(row.name) === plain);
+    const exactPlain = rows.filter((row) => normName(stripCustomerHonorifics(row.name)) === plain);
     if (exactPlain.length === 1) return { kind: "exact", customer: exactPlain[0]! };
     if (exactPlain.length > 1) return { kind: "multiple", customers: exactPlain };
     return { kind: "none" };
   }
-  const exact = rows.filter((row) => customerKey(row.name) === key);
+  const exact = rows.filter((row) => customerKey(stripCustomerHonorifics(row.name)) === key);
   if (exact.length === 1) return { kind: "exact", customer: exact[0]! };
   if (exact.length > 1) return { kind: "multiple", customers: exact };
-  const spokenWords = customerWordKeys(name);
+  const spokenWords = customerWordKeys(cleanedName);
   const prefixMatches = rows.filter((row) => nameStartsWithWords(row.name, spokenWords));
   if (prefixMatches.length === 1) return { kind: "prefix", customer: prefixMatches[0]! };
   if (prefixMatches.length > 1) return { kind: "multiple", customers: prefixMatches };
   const phonetic = phoneticKey(key);
   if (phonetic === "") return { kind: "none" };
-  const soundMatches = rows.filter((row) => phoneticKey(customerKey(row.name)) === phonetic);
+  const soundMatches = rows.filter(
+    (row) => phoneticKey(customerKey(stripCustomerHonorifics(row.name))) === phonetic,
+  );
   if (soundMatches.length === 1) return { kind: "phonetic", customer: soundMatches[0]! };
   if (soundMatches.length > 1) return { kind: "multiple", customers: soundMatches };
   return { kind: "none" };
@@ -825,11 +844,13 @@ function findOrCreateCustomer(db: DatabaseSync, name: string, forceNew = false):
       throw new Error("customer_phonetic:" + match.customer.name + "|" + clean);
     }
   } else {
-    const key = customerKey(clean);
+    const cleanedName = stripCustomerHonorifics(clean);
+    const key = customerKey(cleanedName);
     const rows = db.prepare("SELECT id, name FROM customers ORDER BY id ASC").all() as unknown as CustomerRow[];
-    const exact = rows.find(
-      (row) => (key !== "" && customerKey(row.name) === key) || normName(row.name) === normName(clean),
-    );
+    const exact = rows.find((row) => {
+      const cleanedRow = stripCustomerHonorifics(row.name);
+      return (key !== "" && customerKey(cleanedRow) === key) || normName(cleanedRow) === normName(cleanedName);
+    });
     if (exact) return exact;
   }
   const info = db.prepare("INSERT INTO customers (name, name_norm) VALUES (?, ?)").run(clean, normName(clean));

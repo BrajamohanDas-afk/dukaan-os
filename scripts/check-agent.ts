@@ -1176,5 +1176,27 @@ console.log("Item 4 queued actions ok");
 }
 console.log("Item 5 earlier-saved wording ok");
 
+// Item 6: honorifics are ignored in speech matching
+{
+  const item6Db = openDb(":memory:");
+  seedIfEmpty(item6Db);
+  addCreditEntry(item6Db, { customer: "Anil Verma", items: [], totalPaise: 1000, paidPaise: 1000, rawUtterance: "seed" });
+  configureMock("Anil Verma ji ko 1 kg sugar udhaar", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Anil Verma ji",
+      items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+      total_rupees: 45,
+      paid_rupees: 0,
+    }),
+  });
+  const item6Reply = await handleUtterance(item6Db, "test-key", Buffer.from("fake-audio"), null, "i6");
+  assert.ok(item6Reply.confirmation.includes("Anil Verma's khata"), item6Reply.confirmation);
+  assert.equal((item6Db.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number }).n, 1);
+  assert.equal(getUdhaarFor(item6Db, ["Anil Verma"]).rows[0]?.balancePaise, 4500);
+  item6Db.close();
+}
+console.log("Item 6 honorifics ok");
+
 db.close();
 console.log("agent check ok");

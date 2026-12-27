@@ -1470,6 +1470,20 @@ const i2Add = correctLastEntry(i2Db, {
 assert.equal(i2Add.totalPaise, 10000);
 i2Db.close();
 
+// Item 6: ignore honorifics when matching a customer, except when they are the whole name
+const i6Db = openDb(":memory:");
+seedIfEmpty(i6Db);
+addCreditEntry(i6Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+addCreditEntry(i6Db, { customer: "Anil Verma", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+addCreditEntry(i6Db, { customer: "Bhai", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+for (const variant of ["Ramesh bhai", "Ramesh ji", "Ramesh bhaiya", "Ramesh didi", "Ramesh भाई", "Ramesh जी"]) {
+  assert.equal(findCustomerByName(i6Db, variant)?.name, "Ramesh", `honorific match failed for ${variant}`);
+}
+assert.equal(findCustomerByName(i6Db, "Anil Verma bhai")?.name, "Anil Verma");
+assert.equal(findCustomerByName(i6Db, "Bhai")?.name, "Bhai");
+assert.equal(matchCustomers(i6Db, "Bhai").kind, "exact");
+i6Db.close();
+
 console.log("wave B ledger fixes ok");
 console.log("wave A ledger fixes ok");
 console.log("unit and product fixes ok");

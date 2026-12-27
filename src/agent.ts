@@ -21,6 +21,7 @@ import {
   recordStockIn,
   setItemPrice,
   stockInPriceChange,
+  stripCustomerHonorifics,
   suggestCatalogItem,
   type CorrectEntryInput,
   type ItemInput,
@@ -1103,7 +1104,7 @@ function extractShortNewCustomerName(text: string): string | null {
 }
 
 function nameWordKeys(name: string): string[] {
-  return name
+  return stripCustomerHonorifics(name)
     .trim()
     .split(/\s+/)
     .map((part) => customerKey(part))
