@@ -10,3 +10,5 @@ services:
     envVars:
       - key: SARVAM_API_KEY
         sync: false
+      - key: DUKAAN_PIN
+        sync: false

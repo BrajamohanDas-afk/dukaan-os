@@ -1,7 +1,7 @@
 /* Dukaan-OS workspace: ledger stats, khata, stock and recent entries.
    Data comes only from /api/ledger; all API strings enter the DOM as text. */
 
-import { createVoiceConsole, fetchWithAuth } from "./voice-console.js";
+import { createVoiceConsole, fetchWithAuth, promptForPin } from "./voice-console.js";
 
 const LANG_KEY = "dukaan.lang";
 const REFRESH_MS = 2500;
@@ -21,6 +21,8 @@ const inrPaise = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maxi
 const els = {
   lang: document.getElementById("lang"),
   ledgerError: document.getElementById("ledger-error"),
+  ledgerErrorText: document.getElementById("ledger-error-text"),
+  pinButton: document.getElementById("pin-button"),
   statPending: document.getElementById("stat-pending"),
   statPendingChange: document.getElementById("stat-pending-change"),
   statCustomers: document.getElementById("stat-customers"),
@@ -478,9 +480,10 @@ function renderLedger(data, highlight) {
   renderEntries(entries, highlight);
 }
 
-function setLedgerError(show) {
+function setLedgerError(show, message) {
   if (!els.ledgerError) return;
   if (show) {
+    if (message && els.ledgerErrorText) els.ledgerErrorText.textContent = message;
     if (els.ledgerError.hidden) els.ledgerError.hidden = false;
   } else if (!els.ledgerError.hidden) {
     els.ledgerError.hidden = true;
@@ -506,16 +509,33 @@ function showInitialLoadFailure() {
 
 let requestSeq = 0;
 let refreshing = false;
+let pollingPaused = false;
+
+function pausePolling() {
+  pollingPaused = true;
+  window.clearInterval(refreshTimer);
+}
 
 async function refreshLedger(options = {}) {
   const highlight = options.highlight === true;
+  const allowPrompt = options.allowPrompt !== false;
   const seq = ++requestSeq;
   refreshing = true;
   try {
     const response = await fetchWithAuth("/api/ledger", {
       cache: "no-store",
       headers: { accept: "application/json" },
+      promptOn401: allowPrompt,
     });
+    if (response.status === 401) {
+      if (seq === requestSeq) {
+        pausePolling();
+        setLedgerError(true, "Enter the shop PIN to load the khata.");
+        if (els.pinButton) els.pinButton.hidden = false;
+        showInitialLoadFailure();
+      }
+      return;
+    }
     if (!response.ok) throw new Error(`ledger returned ${response.status}`);
     const data = await response.json();
     if (seq !== requestSeq) return;
@@ -523,6 +543,11 @@ async function refreshLedger(options = {}) {
     hasLoaded = true;
     initialFailureShown = false;
     setLedgerError(false);
+    if (els.pinButton) els.pinButton.hidden = true;
+    if (pollingPaused) {
+      pollingPaused = false;
+      startPolling();
+    }
     renderLedger(data, highlight);
   } catch (error) {
     if (seq !== requestSeq) return;
@@ -573,7 +598,7 @@ const voice = createVoiceConsole({
   onResult: (data) => {
     const toolName = data && data.tool && typeof data.tool.name === "string" ? data.tool.name : "";
     const wroteEntry = ENTRY_WRITE_TOOLS.has(toolName) && data.duplicate !== true;
-    void refreshLedger({ highlight: wroteEntry });
+    void refreshLedger({ highlight: wroteEntry, allowPrompt: false });
   },
 });
 
@@ -583,12 +608,22 @@ function startPolling() {
     if (document.hidden) return;
     if (voice.isBusy()) return;
     if (refreshing) return;
-    void refreshLedger();
+    void refreshLedger({ allowPrompt: false });
   }, REFRESH_MS);
 }
 
+if (els.pinButton) {
+  els.pinButton.addEventListener("click", async () => {
+    if (!(await promptForPin())) return;
+    els.pinButton.hidden = true;
+    pollingPaused = false;
+    await refreshLedger({ allowPrompt: false });
+    if (!pollingPaused) startPolling();
+  });
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !voice.isBusy()) void refreshLedger();
+  if (!document.hidden && !voice.isBusy() && !pollingPaused) void refreshLedger({ allowPrompt: false });
 });
 
 window.addEventListener("pagehide", (event) => {
@@ -600,9 +635,9 @@ window.addEventListener("pagehide", (event) => {
 });
 
 window.addEventListener("pageshow", (event) => {
-  if (!event.persisted) return;
+  if (!event.persisted || pollingPaused) return;
   startPolling();
-  void refreshLedger();
+  void refreshLedger({ allowPrompt: false });
 });
 
 void refreshLedger();

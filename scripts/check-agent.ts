@@ -358,5 +358,97 @@ assert.equal(getStock(sugDb, "Oil")[0]?.qty, 12);
 sugDb.close();
 console.log("product suggestion ok");
 
+// (11) strict confirmations: a yes word inside a longer sentence is not a yes
+assert.equal(classifyConfirmation("haan"), "yes");
+assert.equal(classifyConfirmation("haan ji"), "yes");
+assert.equal(classifyConfirmation("haan, jod do"), null);
+assert.equal(classifyConfirmation("हाँ, जोड़ दो"), "yes");
+assert.equal(classifyConfirmation("Ramesh ke khate mein 1 kilo cheeni bhi add karo"), null);
+assert.equal(classifyConfirmation("haan Ramesh ke khate mein 1 kilo cheeni add karo"), null);
+assert.equal(classifyConfirmation("haan add karo"), null);
+const pendingDb = openDb(":memory:");
+seedIfEmpty(pendingDb);
+addCreditEntry(pendingDb, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4200,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+configureMock("Suresh ke khate mein 1 kg cheeni likh do, 55 rupaye", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Suresh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_paise: 5500,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
+assert.ok(reply.confirmation.includes("Suresh is a new customer"), `Suresh prompt was: ${reply.confirmation}`);
+configureMock("haan Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    total_paise: 4500,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
+assert.ok(reply.confirmation.includes("Ramesh's khata"), `new sale reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(pendingDb, "Suresh"), null, "the pending Suresh sale must not be saved");
+assert.equal(findCustomerByName(pendingDb, "Ramesh")?.name, "Ramesh");
+assert.equal(getStock(pendingDb, "Sugar")[0]?.qty, 14);
+pendingDb.close();
+console.log("strict confirmation pending sale ok");
+
+// (12) paid_in_full prices a cash sale from the catalog with no customer/price;
+// empty customer string is treated as no customer
+const cashDb = openDb(":memory:");
+seedIfEmpty(cashDb);
+configureMock("1 kilo chawal cash", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    items: [{ name: "Rice", qty: 1, unit: "kg" }],
+    paid_in_full: true,
+  }),
+});
+reply = await handleUtterance(cashDb, "test-key", Buffer.from("fake-audio"), null, "cash");
+assert.ok(reply.confirmation.includes("₹55 cash received. No udhaar."), `paid_in_full reply was: ${reply.confirmation}`);
+assert.equal(getStock(cashDb, "Rice")[0]?.qty, 24);
+configureMock("2 kilo cheeni cash, 90 rupaye", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "",
+    items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+    total_paise: 9000,
+    paid_paise: 9000,
+  }),
+});
+reply = await handleUtterance(cashDb, "test-key", Buffer.from("fake-audio"), null, "cash");
+assert.ok(reply.confirmation.includes("₹90 cash received. No udhaar."), `empty customer reply was: ${reply.confirmation}`);
+assert.equal(getStock(cashDb, "Sugar")[0]?.qty, 13);
+const cashCustomers = cashDb.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+assert.equal(cashCustomers.n, 0);
+cashDb.close();
+console.log("paid in full and empty customer ok");
+
+// (13) unknown product with no price still returns the "Did you mean Oil?" hint
+const oilDb = openDb(":memory:");
+seedIfEmpty(oilDb);
+configureMock("Ramesh ke khate mein cooking oil likh do", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Cooking oil", qty: 1, unit: "litre" }],
+  }),
+});
+reply = await handleUtterance(oilDb, "test-key", Buffer.from("fake-audio"), null, "oil");
+assert.ok(reply.confirmation.includes("Did you mean Oil?"), `unknown no-price reply was: ${reply.confirmation}`);
+assert.ok(!reply.confirmation.includes("I did not hear the price"), `should not ask for price first: ${reply.confirmation}`);
+oilDb.close();
+console.log("unknown product before price ok");
+
 db.close();
 console.log("agent check ok");

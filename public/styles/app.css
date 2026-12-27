@@ -754,6 +754,18 @@ main:focus {
   color: var(--warning);
 }
 
+.ledger-error-btn {
+  margin-left: auto;
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+}
+
 .summary {
   display: grid;
   gap: 16px;

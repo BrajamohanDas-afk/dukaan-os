@@ -31,13 +31,13 @@ export const FALLBACK_CONFIRMATION =
   "I could not do that. I can record a sale or payment, update stock, or check udhaar and stock. Please say it again.";
 
 const SYSTEM_PROMPT = `You are the billing brain of a kirana shop. From the shopkeeper's utterance, call exactly one tool:
-- add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_paise and paid_paise are in paise; omit both when no price was spoken, the server prices items from the catalog. For a fully paid walk-in cash sale with no customer name, omit customer and set paid_paise equal to total_paise. For any udhaar (paid_paise less than total_paise), customer is required.
+- add_credit_entry: a sale, usually on udhaar/khata, with customer and items. total_paise and paid_paise are in paise; omit both when no price was spoken, the server prices items from the catalog. For a fully paid walk-in cash sale with no customer name, omit customer and set paid_paise equal to total_paise. For any udhaar (paid_paise less than total_paise), customer is required. When the speaker says cash or paid in full but does not say a price, omit customer, total_paise and paid_paise and set paid_in_full true; the server prices the items from the catalog and marks the sale paid in full.
 - record_payment: the customer is repaying pending udhaar; amount_paise is in paise.
 - correct_last_entry: the shopkeeper is fixing the last entry (for example "150 not 180", wrong items, or wrong payment); pass only the fields that changed.
 - get_udhaar: how much udhaar is pending, for a named customer or the whole khata.
 - get_customer_ledger: one customer's recent khata entries and pending balance.
 - get_stock: stock for a named item or all items.
-- record_stock_in: stock arriving or a new product being added; item, qty, unit, and unit_price_paise if a price was spoken.
+- record_stock_in: stock arriving or a new product being added; item, qty, unit, and unit_price_paise if a price was spoken. unit_price_paise is always the price per unit you pass; if the speaker says a price per dozen, pass the quantity in dozens with unit dozen (for example 1 dozen at 72 rupees -> qty 1, unit dozen, unit_price_paise 7200), not 12 pieces at ₹72 each.
 - adjust_stock: a manual stock correction with a reason; delta_qty is positive to add stock and negative to reduce it. Never use it for a price-only change.
 - set_item_price: update the selling price per unit of an item without changing stock.
 - clear_stock: remove all stock by setting every item quantity to 0; destructive, the server asks for confirmation.
@@ -81,6 +81,7 @@ const TOOLS = [
           },
           total_paise: { type: "integer", description: "Total amount in paise, e.g. Rs 180 -> 18000. Omit if the price was not spoken." },
           paid_paise: { type: "integer", description: "Cash paid now in paise; 0 if fully on credit. Omit if the price was not spoken." },
+          paid_in_full: { type: "boolean", description: "True when the speaker says cash or paid in full without a spoken price; the server computes the total from the catalog and marks it fully paid." },
         },
         required: ["items"],
       },
@@ -196,7 +197,7 @@ const TOOLS = [
           item: { type: "string", description: "Item name as spoken" },
           qty: { type: "number", description: "Quantity received" },
           unit: { type: "string", description: "Unit as spoken: kg, gram, litre, ml, pack, piece, dozen..." },
-          unit_price_paise: { type: "integer", description: "Price per unit in paise, if a price was spoken" },
+          unit_price_paise: { type: "integer", description: "Price per this unit in paise, if a price was spoken. If the price is per dozen, pass unit dozen and quantity in dozens." },
         },
         required: ["item", "qty", "unit"],
       },
@@ -336,7 +337,6 @@ const YES_TOKENS = [
   "haan ji",
   "ok",
   "okay",
-  "add karo",
   "theek hai",
   "thik hai",
   "confirm",
@@ -445,22 +445,57 @@ interface SessionState {
 const sessions = new Map<string, SessionState>();
 const recentWrites = new Map<string, IdempotencyEntry>();
 
-function paddedReply(text: string): string {
-  return ` ${text.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim()} `;
+function replyWords(text: string): string[] {
+  const normalized = text.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim();
+  return normalized === "" ? [] : normalized.split(/\s+/);
 }
 
-function containsToken(padded: string, tokens: readonly string[]): boolean {
-  return tokens.some((token) => padded.includes(` ${token} `));
+function toWordTokens(tokens: readonly string[]): string[][] {
+  return tokens.map((token) => replyWords(token)).filter((words) => words.length > 0);
+}
+
+const YES_TOKEN_WORDS = toWordTokens(YES_TOKENS);
+const NO_TOKEN_WORDS = toWordTokens(NO_TOKENS);
+
+function tokenLengthAt(words: readonly string[], token: readonly string[], start: number): number | null {
+  if (start + token.length > words.length) return null;
+  for (let index = 0; index < token.length; index += 1) {
+    if (words[start + index] !== token[index]) return null;
+  }
+  return token.length;
+}
+
+function containsTokenSequence(words: readonly string[], tokens: readonly string[][]): boolean {
+  for (let start = 0; start < words.length; start += 1) {
+    for (const token of tokens) {
+      if (tokenLengthAt(words, token, start) !== null) return true;
+    }
+  }
+  return false;
+}
+
+function isWholeTokenSequence(words: readonly string[], tokens: readonly string[][]): boolean {
+  const reachable = new Array<boolean>(words.length + 1).fill(false);
+  reachable[0] = true;
+  for (let start = 0; start < words.length; start += 1) {
+    if (!reachable[start]) continue;
+    for (const token of tokens) {
+      const length = tokenLengthAt(words, token, start);
+      if (length !== null) reachable[start + length] = true;
+    }
+  }
+  return reachable[words.length] === true;
 }
 
 export function classifyConfirmation(text: string): "yes" | "no" | "ambiguous" | null {
-  const padded = paddedReply(text);
-  if (padded.trim() === "") return null;
-  const yes = containsToken(padded, YES_TOKENS);
-  const no = containsToken(padded, NO_TOKENS);
-  if (yes && no) return "ambiguous";
-  if (yes) return "yes";
-  if (no) return "no";
+  const words = replyWords(text);
+  if (words.length === 0) return null;
+  const hasYes = containsTokenSequence(words, YES_TOKEN_WORDS);
+  const hasNo = containsTokenSequence(words, NO_TOKEN_WORDS);
+  if (hasYes && hasNo) return "ambiguous";
+  // A yes/no word anywhere inside a longer sentence is not a confirmation.
+  if (hasYes) return isWholeTokenSequence(words, YES_TOKEN_WORDS) ? "yes" : null;
+  if (hasNo) return isWholeTokenSequence(words, NO_TOKEN_WORDS) ? "no" : null;
   return null;
 }
 
@@ -501,6 +536,13 @@ function asString(value: unknown, field: string): string {
 function asOptionalString(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null) return undefined;
   return asString(value, field);
+}
+
+function asOptionalCustomer(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new Error("bad_customer");
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
 }
 
 function asPaise(value: unknown, field: string): number {
@@ -630,16 +672,27 @@ function mapToolError(db: DatabaseSync, message: string): string | null {
 }
 
 function runAddCreditEntry(db: DatabaseSync, args: Record<string, unknown>, transcript: string): string {
-  const customer = asOptionalString(args.customer, "customer");
+  const customer = asOptionalCustomer(args.customer);
   if (customer !== undefined && !isValidCustomerName(db, customer)) throw new Error("bad_customer");
   const items = asItems(args.items);
+  // Check products and units before price so an unknown product gets its
+  // "Did you mean ...?" hint even when no price was spoken.
+  for (const item of items) {
+    const stock = findItemStock(db, item.name);
+    if (stock === null) throw new Error("unknown_product:" + item.name);
+    if (convertQty(item.qty, item.unit, stock.unit) === null) {
+      throw new Error(`unit_mismatch:${stock.name}:${stock.unit}:${item.unit}`);
+    }
+  }
+  const paidInFull = args.paid_in_full === true;
   let totalPaise = asOptionalPaise(args.total_paise, "total_paise") ?? 0;
   if (totalPaise === 0) {
     const priced = catalogTotal(db, items);
     if (priced !== null) totalPaise = priced;
   }
   if (totalPaise <= 0) throw new Error("price_missing");
-  const paidPaise = asOptionalPaise(args.paid_paise, "paid_paise") ?? 0;
+  const spokenPaidPaise = asOptionalPaise(args.paid_paise, "paid_paise");
+  const paidPaise = paidInFull ? totalPaise : spokenPaidPaise ?? 0;
   if (paidPaise > totalPaise) throw new Error("paid_paise exceeds total_paise");
   if (customer === undefined && paidPaise < totalPaise) throw new Error("customer_required");
   const result = addCreditEntry(db, {
@@ -667,7 +720,7 @@ function runRecordPayment(db: DatabaseSync, args: Record<string, unknown>, trans
 }
 
 function runCorrectLastEntry(db: DatabaseSync, args: Record<string, unknown>, transcript: string): string {
-  const customer = asOptionalString(args.customer, "customer");
+  const customer = asOptionalCustomer(args.customer);
   if (customer !== undefined && !isValidCustomerName(db, customer)) throw new Error("bad_customer");
   const newTotalPaise = asOptionalPaise(args.new_total_paise, "new_total_paise");
   const newPaidPaise = asOptionalPaise(args.new_paid_paise, "new_paid_paise");
@@ -870,7 +923,7 @@ function newCustomerName(db: DatabaseSync, toolName: string, rawArgs: string): s
   if (toolName !== "add_credit_entry" && toolName !== "record_payment") return null;
   try {
     const args = parseArgs(rawArgs);
-    const customer = asOptionalString(args.customer, "customer");
+    const customer = asOptionalCustomer(args.customer);
     if (customer === undefined) return null;
     if (!isValidCustomerName(db, customer)) return null;
     if (toolName === "add_credit_entry") {

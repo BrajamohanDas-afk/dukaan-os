@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve, sep } from "node:path";
@@ -35,21 +36,57 @@ function sendJson(res: ServerResponse, data: unknown, status: number): void {
 const db = openDb(DB_PATH);
 seedIfEmpty(db);
 const API_KEY = process.env.SARVAM_API_KEY ?? "";
-const PIN = process.env.DUKAAN_PIN || "1234";
-if (!process.env.DUKAAN_PIN) console.log("DUKAAN_PIN not set; using default PIN 1234");
+const PIN = (process.env.DUKAAN_PIN ?? "").trim();
+if (PIN.length < 6) {
+  console.error("DUKAAN_PIN must be set to at least 6 characters. Refusing to start.");
+  process.exit(1);
+}
 
-// shortcut: in-memory per-IP limits reset on restart and aren't shared across instances.
+// shortcut: limits are keyed by the browser's x-session-id (client-controlled,
+// resets in a new tab), not accounts; use real auth before exposing real shop data.
+// In-memory buckets reset on restart and aren't shared across instances.
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_FAILURES = 10;
+const VOICE_WINDOW_MS = 60_000;
+const VOICE_MAX_REQUESTS = 20;
 const buckets = new Map<string, { count: number; resetAt: number }>();
+function activeBucket(key: string): { count: number; resetAt: number } | undefined {
+  const bucket = buckets.get(key);
+  if (bucket === undefined) return undefined;
+  if (Date.now() >= bucket.resetAt) {
+    buckets.delete(key);
+    return undefined;
+  }
+  return bucket;
+}
 function rateLimited(key: string, limit: number, windowMs: number): boolean {
   const now = Date.now();
   for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
-  const bucket = buckets.get(key);
+  const bucket = activeBucket(key);
   if (bucket === undefined) {
     buckets.set(key, { count: 1, resetAt: now + windowMs });
     return false;
   }
   bucket.count += 1;
   return bucket.count > limit;
+}
+function authLocked(key: string): boolean {
+  const bucket = activeBucket(key);
+  return bucket !== undefined && bucket.count >= AUTH_MAX_FAILURES;
+}
+function clientKey(req: IncomingMessage): string {
+  const rawSession = req.headers["x-session-id"];
+  if (typeof rawSession === "string") {
+    const sessionId = rawSession.trim().slice(0, 64);
+    if (sessionId !== "") return `s:${sessionId}`;
+  }
+  return `ip:${req.socket.remoteAddress ?? "unknown"}`;
+}
+function pinMatches(supplied: string | string[] | undefined): boolean {
+  if (typeof supplied !== "string") return false;
+  const given = Buffer.from(supplied);
+  const expected = Buffer.from(PIN);
+  return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
 async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -78,9 +115,15 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/api/ledger" || (req.method === "POST" && url.pathname === "/api/voice")) {
-    const ip = req.socket.remoteAddress ?? "unknown";
-    if (req.headers["x-pin"] !== PIN) {
-      if (rateLimited(`auth:${ip}`, 10, 60_000)) {
+    const who = clientKey(req);
+    const authKey = `auth:${who}`;
+    // Check the lockout before the PIN so a correct guess does not bypass it.
+    if (authLocked(authKey)) {
+      sendJson(res, { error: "rate_limited", message: "Too many wrong PIN attempts. Wait a minute." }, 429);
+      return;
+    }
+    if (!pinMatches(req.headers["x-pin"])) {
+      if (rateLimited(authKey, AUTH_MAX_FAILURES, AUTH_WINDOW_MS)) {
         sendJson(res, { error: "rate_limited", message: "Too many wrong PIN attempts. Wait a minute." }, 429);
       } else {
         sendJson(res, { error: "unauthorized" }, 401);
@@ -91,7 +134,7 @@ const server = createServer(async (req, res) => {
       sendJson(res, ledgerSnapshot(db), 200);
       return;
     }
-    if (rateLimited(`voice:${ip}`, 20, 60_000)) {
+    if (rateLimited(`voice:${who}`, VOICE_MAX_REQUESTS, VOICE_WINDOW_MS)) {
       sendJson(res, { error: "rate_limited", message: "Too many voice requests. Wait a minute." }, 429);
       return;
     }
@@ -108,7 +151,7 @@ const server = createServer(async (req, res) => {
       const rawLanguage = url.searchParams.get("language")?.trim() ?? "";
       const language = isResponseLanguage(rawLanguage) ? rawLanguage : null;
       const rawSession = req.headers["x-session-id"];
-      const sessionId = typeof rawSession === "string" && rawSession !== "" ? rawSession.slice(0, 64) : "default";
+      const sessionId = typeof rawSession === "string" && rawSession.trim() !== "" ? rawSession.trim().slice(0, 64) : `ip:${who}`;
       const result = await handleUtterance(db, API_KEY, audio, language, sessionId);
       sendJson(res, result, 200);
     } catch (error) {

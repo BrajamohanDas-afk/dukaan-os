@@ -944,6 +944,61 @@ assert.equal(suggestCatalogItem(sugDb, "Tea Biscuit"), "Tea");
 assert.equal(suggestCatalogItem(sugDb, "maida"), null);
 assert.equal(suggestCatalogItem(sugDb, "Dalda"), null);
 
+// more units: aadha litre, quintal, and phrase unit not multiplying a numeric qty
+assert.equal(convertQty(1, "aadha litre", "litre"), 0.5);
+assert.equal(convertQty(1, "aadha litre", "litre"), 0.5);
+assert.equal(convertQty(1, "quintal", "kg"), 100);
+assert.equal(convertQty(1.5, "dedh kilo", "kg"), 1.5);
+assert.equal(convertQty(1, "dedh kilo", "kg"), 1.5);
+assert.equal(convertQty(1, "aadha dozen", "pack"), 6);
+
+// eggs at Rs 72 a dozen: new item stored per piece (12 pieces at Rs 6),
+// and restocking a per-piece item by dozen keeps the price per piece.
+const eggDb = openDb(":memory:");
+seedIfEmpty(eggDb);
+const eggStock = recordStockIn(eggDb, { item: "Eggs", qty: 1, unit: "dozen", unitPricePaise: 7200, rawUtterance: "1 dozen eggs 72" });
+assert.deepEqual({ name: eggStock.name, unit: eggStock.unit, qty: eggStock.qty, pricePaise: eggStock.pricePaise }, {
+  name: "Eggs",
+  unit: "piece",
+  qty: 12,
+  pricePaise: 600,
+});
+assert.equal(catalogTotal(eggDb, [{ name: "Eggs", qty: 1, unit: "piece" }]), 600);
+assert.equal(catalogTotal(eggDb, [{ name: "Eggs", qty: 1, unit: "dozen" }]), 7200);
+const eggRestock = recordStockIn(eggDb, { item: "Eggs", qty: 1, unit: "dozen", unitPricePaise: 12000, rawUtterance: "1 dozen eggs 120" });
+assert.equal(eggRestock.qty, 24);
+assert.equal(eggRestock.unit, "piece");
+assert.equal(eggRestock.pricePaise, 1000);
+eggDb.close();
+
+// correcting a fully paid cash sale keeps paid equal to the new total
+const cashFixDb = openDb(":memory:");
+seedIfEmpty(cashFixDb);
+const cashSale = addCreditEntry(cashFixDb, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 11000,
+  rawUtterance: "2 kg chawal cash",
+});
+assert.equal(cashSale.balancePaise, 0);
+const cashFix = correctLastEntry(cashFixDb, {
+  newItems: [{ name: "Rice", qty: 1, unit: "kg" }],
+  rawUtterance: "2 kg nahi 1 kg",
+});
+assert.equal(cashFix.totalPaise, 5500);
+assert.equal(cashFix.paidPaise, 5500);
+assert.equal(cashFix.kind, "cash_sale");
+assert.equal(cashFix.balancePaise, 0);
+assert.equal(findItemStock(cashFixDb, "Rice")?.qty, 24);
+const cashFixRow = cashFixDb
+  .prepare("SELECT amount_paise, paid_paise, kind FROM entries WHERE id = ?")
+  .get(cashFix.newEntryId) as unknown as { amount_paise: number; paid_paise: number; kind: string };
+assert.equal(cashFixRow.amount_paise, 5500);
+assert.equal(cashFixRow.paid_paise, 5500);
+assert.equal(cashFixRow.kind, "cash_sale");
+cashFixDb.close();
+
 console.log("unit and product fixes ok");
 console.log("ledger check ok");
 db.close();

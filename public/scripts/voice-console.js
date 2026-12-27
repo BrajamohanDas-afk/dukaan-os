@@ -23,25 +23,44 @@ const COPY = {
   nothingRecorded: "Nothing recorded. Hold the button, speak, then release.",
 };
 
+let pinPromptCancelled = false;
+
+export async function promptForPin() {
+  const entered = window.prompt("Enter shop PIN to access the khata:");
+  if (entered === null || entered.trim() === "") {
+    pinPromptCancelled = true;
+    return false;
+  }
+  sessionStorage.setItem("dukaan.pin", entered.trim());
+  pinPromptCancelled = false;
+  return true;
+}
+
 export async function fetchWithAuth(url, options = {}) {
+  const { promptOn401 = true, forcePrompt = false, ...fetchOptions } = options;
+  let sid = sessionStorage.getItem("dukaan.sid");
+  if (!sid) {
+    sid = crypto.randomUUID();
+    sessionStorage.setItem("dukaan.sid", sid);
+  }
+  let lastResponse = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let sid = sessionStorage.getItem("dukaan.sid");
-    if (!sid) {
-      sid = crypto.randomUUID();
-      sessionStorage.setItem("dukaan.sid", sid);
-    }
     const pin = sessionStorage.getItem("dukaan.pin") || "";
     const response = await fetch(url, {
-      ...options,
-      headers: { ...options.headers, "x-pin": pin, "x-session-id": sid },
+      ...fetchOptions,
+      headers: { ...(fetchOptions.headers || {}), "x-pin": pin, "x-session-id": sid },
     });
-    if (response.status !== 401) return response;
+    lastResponse = response;
+    if (response.status !== 401) {
+      if (response.ok) pinPromptCancelled = false;
+      return response;
+    }
     sessionStorage.removeItem("dukaan.pin");
-    const entered = window.prompt("Enter shop PIN to access the khata:");
-    if (entered === null || entered.trim() === "") return response;
-    sessionStorage.setItem("dukaan.pin", entered.trim());
+    const mayPrompt = promptOn401 && (forcePrompt || !pinPromptCancelled);
+    if (!mayPrompt) return response;
+    if (!(await promptForPin())) return response;
   }
-  return fetch(url, options);
+  return lastResponse;
 }
 
 class ConsoleError extends Error {
@@ -626,6 +645,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
         headers: { "content-type": "audio/wav" },
         body: blob,
         signal,
+        forcePrompt: true,
       });
     } catch (error) {
       if (error && error.name === "AbortError") throw error;

@@ -467,6 +467,7 @@ type UnitDimension = "mass" | "volume" | "count";
 interface UnitSpec {
   dimension: UnitDimension;
   factor: number;
+  phrase?: boolean;
 }
 
 const UNIT_SPECS: Record<string, UnitSpec> = {
@@ -476,6 +477,8 @@ const UNIT_SPECS: Record<string, UnitSpec> = {
   kilos: { dimension: "mass", factor: 1 },
   kilogram: { dimension: "mass", factor: 1 },
   kilograms: { dimension: "mass", factor: 1 },
+  quintal: { dimension: "mass", factor: 100 },
+  quintals: { dimension: "mass", factor: 100 },
   g: { dimension: "mass", factor: 0.001 },
   gm: { dimension: "mass", factor: 0.001 },
   gms: { dimension: "mass", factor: 0.001 },
@@ -483,31 +486,38 @@ const UNIT_SPECS: Record<string, UnitSpec> = {
   grams: { dimension: "mass", factor: 0.001 },
   paav: { dimension: "mass", factor: 0.25 },
   pav: { dimension: "mass", factor: 0.25 },
-  "aadha kilo": { dimension: "mass", factor: 0.5 },
-  "adha kilo": { dimension: "mass", factor: 0.5 },
-  "aadha kg": { dimension: "mass", factor: 0.5 },
-  "adha kg": { dimension: "mass", factor: 0.5 },
-  "half kg": { dimension: "mass", factor: 0.5 },
-  "half kilo": { dimension: "mass", factor: 0.5 },
-  "aadha": { dimension: "mass", factor: 0.5 },
-  "dedh kilo": { dimension: "mass", factor: 1.5 },
-  "dedh kg": { dimension: "mass", factor: 1.5 },
-  "dedh": { dimension: "mass", factor: 1.5 },
-  "dhai kilo": { dimension: "mass", factor: 2.5 },
-  "dhai kg": { dimension: "mass", factor: 2.5 },
-  "dhai": { dimension: "mass", factor: 2.5 },
-  "sawa kilo": { dimension: "mass", factor: 1.25 },
-  "sawa kg": { dimension: "mass", factor: 1.25 },
+  "aadha kilo": { dimension: "mass", factor: 0.5, phrase: true },
+  "adha kilo": { dimension: "mass", factor: 0.5, phrase: true },
+  "aadha kg": { dimension: "mass", factor: 0.5, phrase: true },
+  "adha kg": { dimension: "mass", factor: 0.5, phrase: true },
+  "half kg": { dimension: "mass", factor: 0.5, phrase: true },
+  "half kilo": { dimension: "mass", factor: 0.5, phrase: true },
+  "aadha": { dimension: "mass", factor: 0.5, phrase: true },
+  "dedh kilo": { dimension: "mass", factor: 1.5, phrase: true },
+  "dedh kg": { dimension: "mass", factor: 1.5, phrase: true },
+  "dedh": { dimension: "mass", factor: 1.5, phrase: true },
+  "dhai kilo": { dimension: "mass", factor: 2.5, phrase: true },
+  "dhai kg": { dimension: "mass", factor: 2.5, phrase: true },
+  "dhai": { dimension: "mass", factor: 2.5, phrase: true },
+  "sawa kilo": { dimension: "mass", factor: 1.25, phrase: true },
+  "sawa kg": { dimension: "mass", factor: 1.25, phrase: true },
   pao: { dimension: "mass", factor: 0.25 },
   "ग्राम": { dimension: "mass", factor: 0.001 },
   "किलो": { dimension: "mass", factor: 1 },
   "किलोग्राम": { dimension: "mass", factor: 1 },
   "पाव": { dimension: "mass", factor: 0.25 },
-  "आधा किलो": { dimension: "mass", factor: 0.5 },
-  "डेढ़ किलो": { dimension: "mass", factor: 1.5 },
-  "डेढ किलो": { dimension: "mass", factor: 1.5 },
-  "ढाई किलो": { dimension: "mass", factor: 2.5 },
+  "आधा किलो": { dimension: "mass", factor: 0.5, phrase: true },
+  "डेढ़ किलो": { dimension: "mass", factor: 1.5, phrase: true },
+  "डेढ किलो": { dimension: "mass", factor: 1.5, phrase: true },
+  "ढाई किलो": { dimension: "mass", factor: 2.5, phrase: true },
   "दर्जन": { dimension: "count", factor: 12 },
+  "aadha litre": { dimension: "volume", factor: 0.5, phrase: true },
+  "adha litre": { dimension: "volume", factor: 0.5, phrase: true },
+  "aadha liter": { dimension: "volume", factor: 0.5, phrase: true },
+  "half litre": { dimension: "volume", factor: 0.5, phrase: true },
+  "half liter": { dimension: "volume", factor: 0.5, phrase: true },
+  "aadha l": { dimension: "volume", factor: 0.5, phrase: true },
+  "आधा लीटर": { dimension: "volume", factor: 0.5, phrase: true },
   "लीटर": { dimension: "volume", factor: 1 },
   "मिलीलीटर": { dimension: "volume", factor: 0.001 },
   l: { dimension: "volume", factor: 1 },
@@ -537,7 +547,7 @@ const UNIT_SPECS: Record<string, UnitSpec> = {
   pkts: { dimension: "count", factor: 1 },
   dozen: { dimension: "count", factor: 12 },
   dz: { dimension: "count", factor: 12 },
-  "aadha dozen": { dimension: "count", factor: 6 },
+  "aadha dozen": { dimension: "count", factor: 6, phrase: true },
 };
 
 function roundQty(value: number): number {
@@ -552,7 +562,10 @@ export function convertQty(qty: number, fromUnit: string, toUnit: string): numbe
   const toSpec = UNIT_SPECS[to];
   if (fromSpec === undefined || toSpec === undefined) return null;
   if (fromSpec.dimension !== toSpec.dimension) return null;
-  return roundQty((qty * fromSpec.factor) / toSpec.factor);
+  // A quantity-phrase unit ("aadha kilo", "dedh kilo") already carries the amount
+  // when the model sends qty != 1 alongside it; use qty as the base unit then.
+  const factor = fromSpec.phrase === true && qty !== 1 ? 1 : fromSpec.factor;
+  return roundQty((qty * factor) / toSpec.factor);
 }
 
 interface IndicScriptRange {
@@ -857,21 +870,35 @@ export function recordStockIn(db: DatabaseSync, input: StockInInput): StockResul
     if (existing) {
       const qty = itemQty(existing, input.qty, input.unit);
       const newQty = roundQty(existing.stock_qty + qty);
-      const newPrice = input.unitPricePaise !== null ? input.unitPricePaise : existing.price_paise;
+      let newPrice = existing.price_paise;
+      if (input.unitPricePaise !== null) {
+        const perSpokenUnit = itemQty(existing, 1, input.unit);
+        if (perSpokenUnit <= 0) throw new Error("bad_args");
+        newPrice = Math.round(input.unitPricePaise / perSpokenUnit);
+      }
       db.prepare("UPDATE items SET stock_qty = ?, price_paise = ? WHERE id = ?").run(newQty, newPrice, existing.id);
       db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(existing.id, qty, reason);
       db.exec("COMMIT");
       return { name: existing.name, unit: existing.unit, qty: newQty, pricePaise: newPrice };
     }
     const clean = input.item.trim();
-    const price = input.unitPricePaise ?? 0;
+    let unit = input.unit.trim();
+    let qty = input.qty;
+    let price = input.unitPricePaise ?? 0;
+    // Store dozen-priced goods per piece when the price divides evenly, so a
+    // later per-piece sale is not charged the dozen price.
+    if (normName(unit) === "dozen" && price > 0 && price % 12 === 0) {
+      qty = roundQty(qty * 12);
+      price = price / 12;
+      unit = "piece";
+    }
     const info = db
       .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, ?, ?)")
-      .run(clean, normName(clean), input.unit, price, input.qty);
+      .run(clean, normName(clean), unit, price, qty);
     const itemId = Number(info.lastInsertRowid);
-    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(itemId, input.qty, reason);
+    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(itemId, qty, reason);
     db.exec("COMMIT");
-    return { name: clean, unit: input.unit, qty: input.qty, pricePaise: price };
+    return { name: clean, unit, qty, pricePaise: price };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -1001,7 +1028,7 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
       // speaking a new total, otherwise the old amount would stick to new qty.
       const repriced = input.newTotalPaise === undefined && input.newItems !== undefined ? catalogTotal(db, input.newItems) : null;
       const total = input.newTotalPaise ?? repriced ?? original.amount_paise;
-      const paid = input.newPaidPaise ?? original.paid_paise;
+      const paid = input.newPaidPaise ?? (original.kind === "cash_sale" ? total : original.paid_paise);
       if (!Number.isInteger(total) || total <= 0 || !Number.isInteger(paid) || paid < 0 || paid > total) {
         throw new Error("bad_args");
       }

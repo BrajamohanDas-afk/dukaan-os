@@ -92,7 +92,7 @@ Seeded catalog: Flour (kg), Oil (litre), Sugar (kg), Tea (pack), Dal (kg), Rice 
 
 ```bash
 npm install
-cp .env.example .env     # set SARVAM_API_KEY from https://indus.sarvam.ai/key-management
+cp .env.example .env     # set SARVAM_API_KEY and a 6+ character DUKAAN_PIN
 npm run dev              # http://localhost:3000 (landing and /app workspace)
 npm run check            # database + ledger assertions
 npm run eval             # 33-case synthetic-voice evaluation
