@@ -954,6 +954,12 @@ assert.equal(suggestCatalogItem(sugDb, "Coconut Oil"), "Oil");
 assert.equal(suggestCatalogItem(sugDb, "Tea Biscuit"), "Tea");
 assert.equal(suggestCatalogItem(sugDb, "maida"), null);
 assert.equal(suggestCatalogItem(sugDb, "Dalda"), null);
+assert.equal(findItemStock(sugDb, "चना"), null);
+assert.equal(suggestCatalogItem(sugDb, "चना"), "Sugar");
+assert.equal(findItemStock(sugDb, "तिल"), null);
+assert.equal(suggestCatalogItem(sugDb, "तिल"), "Oil");
+assert.equal(findItemStock(sugDb, "Dalia"), null);
+assert.equal(suggestCatalogItem(sugDb, "Dalia"), "Dal");
 
 // more units: aadha litre, quintal, and phrase unit not multiplying a numeric qty
 assert.equal(convertQty(1, "aadha litre", "litre"), 0.5);
@@ -1493,10 +1499,15 @@ seedIfEmpty(itemMatchDb);
 assert.equal(findItemStock(itemMatchDb, "Tea packet")?.name, "Tea");
 assert.equal(findItemStock(itemMatchDb, "चावल 2 kg")?.name, "Rice");
 recordStockIn(itemMatchDb, { item: "मैगी", qty: 10, unit: "pack", unitPricePaise: 1400, rawUtterance: "10 मैगी" });
-assert.equal(findItemStock(itemMatchDb, "Maggi")?.name, "मैगी");
-assert.equal(findItemStock(itemMatchDb, "Maggie")?.name, "मैगी");
-assert.equal(findItemStock(itemMatchDb, "Maggi packet")?.name, "मैगी");
-assert.equal(findItemStock(itemMatchDb, "Maggi ka packet")?.name, "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maigi")?.name, "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggi"), null);
+assert.equal(suggestCatalogItem(itemMatchDb, "Maggi"), "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggie"), null);
+assert.equal(suggestCatalogItem(itemMatchDb, "Maggie"), "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggi packet"), null);
+assert.equal(suggestCatalogItem(itemMatchDb, "Maggi packet"), "मैगी");
+assert.equal(findItemStock(itemMatchDb, "Maggi ka packet"), null);
+assert.equal(suggestCatalogItem(itemMatchDb, "Maggi ka packet"), "मैगी");
 assert.equal(findItemStock(itemMatchDb, "Coconut Oil"), null);
 assert.equal(suggestCatalogItem(itemMatchDb, "Coconut Oil"), "Oil");
 assert.equal(findItemStock(itemMatchDb, "Tea Biscuit"), null);
@@ -1504,11 +1515,37 @@ assert.equal(suggestCatalogItem(itemMatchDb, "Tea Biscuit"), "Tea");
 const itemMatchEnDb = openDb(":memory:");
 seedIfEmpty(itemMatchEnDb);
 recordStockIn(itemMatchEnDb, { item: "Maggi", qty: 10, unit: "pack", unitPricePaise: 1400, rawUtterance: "10 Maggi" });
-assert.equal(findItemStock(itemMatchEnDb, "मैगी")?.name, "Maggi");
-assert.equal(findItemStock(itemMatchEnDb, "Maggie")?.name, "Maggi");
-assert.equal(findItemStock(itemMatchEnDb, "मैगी पैकेट")?.name, "Maggi");
+assert.equal(findItemStock(itemMatchEnDb, "मैगी"), null);
+assert.equal(suggestCatalogItem(itemMatchEnDb, "मैगी"), "Maggi");
+assert.equal(findItemStock(itemMatchEnDb, "Maggie"), null);
+assert.equal(suggestCatalogItem(itemMatchEnDb, "Maggie"), "Maggi");
+assert.equal(findItemStock(itemMatchEnDb, "मैगी पैकेट"), null);
+assert.equal(suggestCatalogItem(itemMatchEnDb, "मैगी पैकेट"), "Maggi");
 itemMatchEnDb.close();
 itemMatchDb.close();
+
+// Silent matching never merges similar-sounding names; suggestions keep them discoverable.
+const neverMatchPairs: [string, string][] = [
+  ["चना", "चीनी"],
+  ["चूना", "चीनी"],
+  ["तिल", "तेल"],
+  ["मूंग", "Maggi"],
+  ["Dalia", "Dal"],
+  ["Til", "Tel"],
+  ["Chana", "Chini"],
+];
+for (const [first, second] of neverMatchPairs) {
+  for (const [saved, query] of [
+    [first, second],
+    [second, first],
+  ] as const) {
+    const pairDb = openDb(":memory:");
+    recordStockIn(pairDb, { item: saved, qty: 10, unit: "kg", unitPricePaise: 1000, rawUtterance: `seed ${saved}` });
+    assert.equal(findItemStock(pairDb, query), null, `${query} must not silently match ${saved}`);
+    assert.equal(suggestCatalogItem(pairDb, query), saved, `${query} should suggest ${saved}`);
+    pairDb.close();
+  }
+}
 
 // Item 3: correction accepts a spoken item name with quantity/unit in it.
 const corr3Db = openDb(":memory:");

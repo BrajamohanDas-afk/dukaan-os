@@ -891,10 +891,10 @@ export function cleanItemName(name: string): string {
   return kept.length > 0 ? kept.join(" ") : name.trim();
 }
 
-function itemMatchKey(name: string): string {
+function itemScriptKey(name: string): string {
   const cleaned = cleanItemName(name);
-  const key = customerKey(cleaned) || normName(cleaned).replace(/[^\p{L}\p{N}]/gu, "");
-  return key.replace(/(.)\1+/g, "$1");
+  const key = customerKey(cleaned) || normName(cleaned);
+  return key.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 }
 
 function itemConsonants(key: string): string {
@@ -903,32 +903,41 @@ function itemConsonants(key: string): string {
     .replace(/(.)\1+/g, "$1");
 }
 
-function itemKeysClose(a: string, b: string): boolean {
-  if (a === b) return true;
-  const ca = itemConsonants(a);
-  const cb = itemConsonants(b);
-  if (ca.length >= 2 && ca === cb) return true;
-  if (a.length < 3 || b.length < 3 || a[0] !== b[0]) return false;
-  if (Math.abs(a.length - b.length) > 1) return false;
+function itemConsonantsMatch(a: string, b: string): boolean {
+  const ka = itemScriptKey(a);
+  const kb = itemScriptKey(b);
+  if (ka === "" || kb === "") return false;
+  if (ka === kb) return true;
+  const ca = itemConsonants(ka);
+  const cb = itemConsonants(kb);
+  return ca.length >= 2 && ca === cb;
+}
+
+function itemNamesSimilar(a: string, b: string): boolean {
+  if (itemConsonantsMatch(a, b)) return true;
+  const ka = itemScriptKey(a);
+  const kb = itemScriptKey(b);
+  if (ka === "" || kb === "") return false;
+  if (ka.length < 3 || kb.length < 3 || ka[0] !== kb[0] || Math.abs(ka.length - kb.length) > 1) return false;
   let i = 0;
   let j = 0;
   let edits = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
+  while (i < ka.length && j < kb.length) {
+    if (ka[i] === kb[j]) {
       i += 1;
       j += 1;
       continue;
     }
     edits += 1;
     if (edits > 1) return false;
-    if (a.length > b.length) i += 1;
-    else if (b.length > a.length) j += 1;
+    if (ka.length > kb.length) i += 1;
+    else if (kb.length > ka.length) j += 1;
     else {
       i += 1;
       j += 1;
     }
   }
-  if (i < a.length || j < b.length) edits += 1;
+  if (i < ka.length || j < kb.length) edits += 1;
   return edits <= 1;
 }
 
@@ -960,10 +969,10 @@ function findItem(db: DatabaseSync, name: string): ItemRow | undefined {
     const cleanedExact = findExactItem(all, cleaned);
     if (cleanedExact !== undefined) return cleanedExact;
   }
-  const inputKey = itemMatchKey(name);
+  const inputKey = itemScriptKey(name);
   if (inputKey === "") return undefined;
-  const fuzzy = all.filter((row) => itemKeysClose(inputKey, itemMatchKey(row.name)));
-  if (fuzzy.length === 1) return fuzzy[0];
+  const scriptMatches = all.filter((row) => itemScriptKey(row.name) === inputKey);
+  if (scriptMatches.length === 1) return scriptMatches[0];
   return undefined;
 }
 
@@ -973,6 +982,15 @@ function itemQty(row: ItemRow, qty: number, unit: string): number {
   return converted;
 }
 
+function itemAliasNames(row: ItemRow): string[] {
+  const names = [row.name];
+  const target = ITEM_ALIASES[normName(row.name)] ?? row.name;
+  for (const [key, value] of Object.entries(ITEM_ALIASES)) {
+    if (value === target && !names.includes(key)) names.push(key);
+  }
+  return names;
+}
+
 export function suggestCatalogItem(db: DatabaseSync, name: string): string | null {
   const all = db.prepare("SELECT * FROM items").all() as unknown as ItemRow[];
   const tokens = normName(cleanItemName(name)).split(/\s+/).filter((token) => token !== "");
@@ -980,10 +998,15 @@ export function suggestCatalogItem(db: DatabaseSync, name: string): string | nul
     if (token.length < 2) continue;
     const exact = findExactItem(all, token);
     if (exact !== undefined) return exact.name;
-    const tokenKey = itemMatchKey(token);
-    if (tokenKey === "") continue;
-    const fuzzy = all.filter((row) => itemKeysClose(tokenKey, itemMatchKey(row.name)));
-    if (fuzzy.length === 1) return fuzzy[0]!.name;
+  }
+  for (const token of tokens) {
+    if (token.length < 2) continue;
+    const consonantMatches = all.filter((row) =>
+      itemAliasNames(row).some((candidate) => itemConsonantsMatch(token, candidate)),
+    );
+    if (consonantMatches.length === 1) return consonantMatches[0]!.name;
+    const similar = all.filter((row) => itemAliasNames(row).some((candidate) => itemNamesSimilar(token, candidate)));
+    if (similar.length === 1) return similar[0]!.name;
   }
   return null;
 }
