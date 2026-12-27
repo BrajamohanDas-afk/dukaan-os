@@ -23,6 +23,16 @@ const COPY = {
   nothingRecorded: "Nothing recorded. Hold the button, speak, then release.",
 };
 
+const ENTRY_WRITE_TOOLS = new Set([
+  "add_credit_entry",
+  "record_payment",
+  "correct_last_entry",
+  "record_stock_in",
+  "adjust_stock",
+  "set_item_price",
+  "clear_stock",
+]);
+
 let pinPromptCancelled = false;
 
 export async function promptForPin() {
@@ -231,6 +241,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     transcript: byId("transcript"),
     confirm: byId("confirm"),
     duplicate: byId("duplicate-note"),
+    audioFailed: byId("audio-failed-note"),
     play: byId("play-confirm"),
     error: byId("voice-error"),
     errorText: byId("voice-error-text"),
@@ -690,6 +701,9 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
     const confirmation = typeof data.confirmation === "string" ? data.confirmation.trim() : "";
     setResultText(els.confirm, confirmation || "No reply from the khata.", confirmation === "");
     els.duplicate.hidden = data.duplicate !== true;
+    const toolName = data && data.tool && typeof data.tool.name === "string" ? data.tool.name : "";
+    const wrote = ENTRY_WRITE_TOOLS.has(toolName);
+    if (els.audioFailed) els.audioFailed.hidden = !(data.audio_failed === true && wrote);
     els.meta.textContent = formatMeta(data);
     stopAudio();
     audioSrc = typeof data.audio_base64 === "string" && data.audio_base64.length > 0 ? data.audio_base64 : null;
@@ -878,6 +892,7 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
   els.meta.textContent = COPY.metaPlaceholder;
   els.play.hidden = true;
   els.duplicate.hidden = true;
+  if (els.audioFailed) els.audioFailed.hidden = true;
   els.error.hidden = true;
   setStatus("ready", "Ready");
   setTalk(false, LABELS.idle, false);

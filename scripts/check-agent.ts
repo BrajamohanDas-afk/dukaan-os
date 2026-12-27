@@ -65,6 +65,7 @@ let mockIntent = "chatter";
 let mockToolCall: MockToolCall | null = null;
 const capturedChatBodies: CapturedChatBody[] = [];
 let chatCallCount = 0;
+let mockTtsStatus = 200;
 
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
@@ -108,6 +109,9 @@ const mockFetch: typeof fetch = async (input, init) => {
     return jsonResponse({ translated_text: parsed.input ?? "" });
   }
   if (path === "/text-to-speech") {
+    if (mockTtsStatus !== 200) {
+      return new Response("service unavailable", { status: mockTtsStatus });
+    }
     return jsonResponse({ audios: ["AA=="] });
   }
   throw new Error(`unexpected fetch path: ${path}`);
@@ -358,14 +362,22 @@ assert.equal(getStock(sugDb, "Oil")[0]?.qty, 12);
 sugDb.close();
 console.log("product suggestion ok");
 
-// (11) strict confirmations: a yes word inside a longer sentence is not a yes
+// (11) strict confirmations: a yes word plus short fillers is a yes; a sentence is not
 assert.equal(classifyConfirmation("haan"), "yes");
 assert.equal(classifyConfirmation("haan ji"), "yes");
-assert.equal(classifyConfirmation("haan, jod do"), null);
+assert.equal(classifyConfirmation("haan, jod do"), "yes");
 assert.equal(classifyConfirmation("हाँ, जोड़ दो"), "yes");
 assert.equal(classifyConfirmation("Ramesh ke khate mein 1 kilo cheeni bhi add karo"), null);
 assert.equal(classifyConfirmation("haan Ramesh ke khate mein 1 kilo cheeni add karo"), null);
-assert.equal(classifyConfirmation("haan add karo"), null);
+assert.equal(classifyConfirmation("haan add karo"), "yes");
+// A6 natural yes/no fillers
+for (const yes of ["Haan kar do", "haan likh do", "haan bhai", "yes please", "yes add them", "हाँ कर दो"]) {
+  assert.equal(classifyConfirmation(yes), "yes", `expected yes: ${yes}`);
+}
+for (const no of ["nahi rehne do", "no thanks"]) {
+  assert.equal(classifyConfirmation(no), "no", `expected no: ${no}`);
+}
+assert.equal(classifyConfirmation("Haan nahi rehne do"), "ambiguous");
 const pendingDb = openDb(":memory:");
 seedIfEmpty(pendingDb);
 addCreditEntry(pendingDb, {
@@ -386,7 +398,7 @@ configureMock("Suresh ke khate mein 1 kg cheeni likh do, 55 rupaye", "credit", {
 });
 reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
 assert.ok(reply.confirmation.includes("Suresh is a new customer"), `Suresh prompt was: ${reply.confirmation}`);
-configureMock("haan Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", {
+const rameshSaleMock = {
   name: "add_credit_entry",
   arguments: JSON.stringify({
     customer: "Ramesh",
@@ -394,7 +406,15 @@ configureMock("haan Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", 
     total_paise: 4500,
     paid_paise: 0,
   }),
-});
+};
+// A reply that starts with a yes word but continues as a sentence keeps waiting.
+configureMock("haan Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", rameshSaleMock);
+reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
+assert.ok(reply.confirmation.includes("Please say yes to confirm"), `retry reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(pendingDb, "Suresh"), null);
+assert.equal(getStock(pendingDb, "Sugar")[0]?.qty, 15);
+// A new command (no leading yes/no) replaces the waiting sale and never confirms it.
+configureMock("Ramesh ke khate mein 1 kilo cheeni bhi add karo", "credit", rameshSaleMock);
 reply = await handleUtterance(pendingDb, "test-key", Buffer.from("fake-audio"), null, "strict");
 assert.ok(reply.confirmation.includes("Ramesh's khata"), `new sale reply was: ${reply.confirmation}`);
 assert.equal(findCustomerByName(pendingDb, "Suresh"), null, "the pending Suresh sale must not be saved");
@@ -449,6 +469,182 @@ assert.ok(reply.confirmation.includes("Did you mean Oil?"), `unknown no-price re
 assert.ok(!reply.confirmation.includes("I did not hear the price"), `should not ask for price first: ${reply.confirmation}`);
 oilDb.close();
 console.log("unknown product before price ok");
+
+// (14) A2/A4/A6/A1/A3/B4 agent flows
+// A3: a voice failure after a write returns text + audio_failed, and saves only once
+const a3Db = openDb(":memory:");
+seedIfEmpty(a3Db);
+addCreditEntry(a3Db, { customer: "Ramesh", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("Ramesh bought 2 kg rice for 110 rupees", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 2, unit: "kg" }],
+    total_paise: 11000,
+    paid_paise: 0,
+  }),
+});
+mockTtsStatus = 503;
+reply = await handleUtterance(a3Db, "test-key", Buffer.from("fake-audio"), null, "a3");
+mockTtsStatus = 200;
+assert.equal(reply.audio_base64, "");
+assert.equal(reply.audio_failed, true);
+assert.ok(reply.confirmation.includes("₹110"), `A3 reply was: ${reply.confirmation}`);
+const a3Entries = a3Db.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number };
+assert.equal(a3Entries.n, 2);
+assert.equal(getStock(a3Db, "Rice")[0]?.qty, 23);
+a3Db.close();
+console.log("A3 audio failure text ok");
+
+// A2: first-name sale uses the full saved name; two names asks; multi-name query answers both
+const a2AgentDb = openDb(":memory:");
+seedIfEmpty(a2AgentDb);
+addCreditEntry(a2AgentDb, { customer: "Ramesh Kumar", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+addCreditEntry(a2AgentDb, { customer: "Sunita Sharma", items: [], totalPaise: 5000, paidPaise: 0, rawUtterance: "seed" });
+configureMock("Ramesh ko 3 kg sugar udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Sugar", qty: 3, unit: "kg" }],
+    total_paise: 13500,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("Ramesh Kumar's khata"), `A2 sale reply was: ${reply.confirmation}`);
+configureMock("Ramesh aur Sunita ka kitna udhaar baki hai", "query_udhaar", {
+  name: "get_udhaar",
+  arguments: JSON.stringify({ customers: ["Ramesh", "Sunita"] }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("Ramesh Kumar") && reply.confirmation.includes("Sunita Sharma"), `A2 query was: ${reply.confirmation}`);
+assert.ok(reply.confirmation.includes("₹235") && reply.confirmation.includes("₹50"), `A2 balances were: ${reply.confirmation}`);
+addCreditEntry(a2AgentDb, { customer: "Ramesh Sharma", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+const a2EntriesBefore = (a2AgentDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+configureMock("Ramesh ko 1 kg rice udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Rice", qty: 1, unit: "kg" }],
+    total_paise: 5500,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("more than one customer"), `A2 ambiguous reply was: ${reply.confirmation}`);
+const a2EntriesAfter = (a2AgentDb.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number }).n;
+assert.equal(a2EntriesAfter, a2EntriesBefore);
+configureMock("new customer Ramesh ko 2 kg flour udhaar", "credit", {
+  name: "add_credit_entry",
+  arguments: JSON.stringify({
+    customer: "Ramesh",
+    items: [{ name: "Flour", qty: 2, unit: "kg" }],
+    total_paise: 8400,
+    paid_paise: 0,
+  }),
+});
+reply = await handleUtterance(a2AgentDb, "test-key", Buffer.from("fake-audio"), null, "a2");
+assert.ok(reply.confirmation.includes("Ramesh's khata"), `A2 explicit new reply was: ${reply.confirmation}`);
+assert.equal(findCustomerByName(a2AgentDb, "Ramesh")?.name, "Ramesh");
+a2AgentDb.close();
+console.log("A2 first name and ambiguity ok");
+
+// A4: item correction through the tool keeps other items
+const a4AgentDb = openDb(":memory:");
+seedIfEmpty(a4AgentDb);
+addCreditEntry(a4AgentDb, {
+  customer: "Ramesh",
+  items: [
+    { name: "Rice", qty: 2, unit: "kg" },
+    { name: "Oil", qty: 1, unit: "litre" },
+  ],
+  totalPaise: 25000,
+  paidPaise: 0,
+  rawUtterance: "seed",
+});
+configureMock("Ramesh ka rice 1 kg kar do", "correct", {
+  name: "correct_last_entry",
+  arguments: JSON.stringify({ customer: "Ramesh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+});
+reply = await handleUtterance(a4AgentDb, "test-key", Buffer.from("fake-audio"), null, "a4");
+assert.ok(reply.confirmation.includes("₹195"), `A4 reply was: ${reply.confirmation}`);
+configureMock("Ramesh ke bill se oil hata do", "correct", {
+  name: "correct_last_entry",
+  arguments: JSON.stringify({ customer: "Ramesh", remove_items: ["Oil"] }),
+});
+reply = await handleUtterance(a4AgentDb, "test-key", Buffer.from("fake-audio"), null, "a4");
+assert.ok(reply.confirmation.includes("₹55"), `A4 remove reply was: ${reply.confirmation}`);
+a4AgentDb.close();
+console.log("A4 item correction tool ok");
+
+// A6: natural yes confirms; natural no cancels
+for (const [phrase, expected] of [["haan kar do", "Mohan's khata"], ["nahi rehne do", "Cancelled."]] as const) {
+  const a6Db = openDb(":memory:");
+  seedIfEmpty(a6Db);
+  configureMock("Add 2 kg Sugar to Gopal's khata, 90 rupees", "credit", {
+    name: "add_credit_entry",
+    arguments: JSON.stringify({
+      customer: "Gopal",
+      items: [{ name: "Sugar", qty: 2, unit: "kg" }],
+      total_paise: 9000,
+      paid_paise: 0,
+    }),
+  });
+  reply = await handleUtterance(a6Db, "test-key", Buffer.from("fake-audio"), null, `a6-${phrase}`);
+  assert.ok(reply.confirmation.includes("new customer"), `A6 prompt was: ${reply.confirmation}`);
+  configureMock(phrase, "chatter", null);
+  reply = await handleUtterance(a6Db, "test-key", Buffer.from("fake-audio"), null, `a6-${phrase}`);
+  assert.ok(reply.confirmation.includes(expected === "Mohan's khata" ? "Gopal's khata" : expected), `A6 reply for ${phrase}: ${reply.confirmation}`);
+  if (phrase.startsWith("haan")) {
+    assert.equal(getStock(a6Db, "Sugar")[0]?.qty, 13);
+  } else {
+    assert.equal(findCustomerByName(a6Db, "Gopal"), null);
+    assert.equal(getStock(a6Db, "Sugar")[0]?.qty, 15);
+  }
+  a6Db.close();
+}
+console.log("A6 natural yes/no ok");
+
+// A1: large price change asks yes/no before writing
+const a1AgentDb = openDb(":memory:");
+seedIfEmpty(a1AgentDb);
+configureMock("Sugar 1 kg stock mein daalo, 100 rupaye kilo", "stock_in", {
+  name: "record_stock_in",
+  arguments: JSON.stringify({ item: "Sugar", qty: 1, unit: "kg", unit_price_paise: 10000 }),
+});
+reply = await handleUtterance(a1AgentDb, "test-key", Buffer.from("fake-audio"), null, "a1");
+assert.ok(reply.confirmation.includes("more than 50%"), `A1 price prompt was: ${reply.confirmation}`);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.price_paise, 4500);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.qty, 15);
+configureMock("haan", "chatter", null);
+reply = await handleUtterance(a1AgentDb, "test-key", Buffer.from("fake-audio"), null, "a1");
+assert.ok(reply.confirmation.includes("Sugar"), `A1 confirm reply was: ${reply.confirmation}`);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.price_paise, 10000);
+assert.equal(getStock(a1AgentDb, "Sugar")[0]?.qty, 16);
+a1AgentDb.close();
+console.log("A1 price change confirmation ok");
+
+// B4: part-paid correction explains the paid amount problem
+const b4AgentDb = openDb(":memory:");
+seedIfEmpty(b4AgentDb);
+addCreditEntry(b4AgentDb, {
+  customer: "Suresh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 8000,
+  rawUtterance: "seed",
+});
+configureMock("Suresh ka rice 1 kg kar do", "correct", {
+  name: "correct_last_entry",
+  arguments: JSON.stringify({ customer: "Suresh", new_items: [{ name: "Rice", qty: 1, unit: "kg" }] }),
+});
+reply = await handleUtterance(b4AgentDb, "test-key", Buffer.from("fake-audio"), null, "b4");
+assert.ok(
+  reply.confirmation.includes("paid amount ₹80") && reply.confirmation.includes("₹55") && reply.confirmation.includes("How much was paid?"),
+  `B4 reply was: ${reply.confirmation}`,
+);
+b4AgentDb.close();
+console.log("B4 part-paid message ok");
 
 db.close();
 console.log("agent check ok");

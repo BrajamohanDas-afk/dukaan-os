@@ -341,6 +341,7 @@ export interface ItemInput {
 
 export interface CreditEntryInput {
   customer?: string;
+  newCustomer?: boolean;
   items: ItemInput[];
   totalPaise: number;
   paidPaise: number;
@@ -400,6 +401,7 @@ export interface StockInInput {
   qty: number;
   unit: string;
   unitPricePaise: number | null;
+  priceUnit?: string;
   rawUtterance: string;
 }
 
@@ -408,6 +410,7 @@ export interface CorrectEntryInput {
   newTotalPaise?: number;
   newPaidPaise?: number;
   newItems?: ItemInput[];
+  removeItems?: string[];
   newAmountPaise?: number;
   rawUtterance: string;
 }
@@ -673,26 +676,105 @@ export function seedIfEmpty(db: DatabaseSync): void {
   }
 }
 
-function findCustomer(db: DatabaseSync, name: string): CustomerRow | undefined {
+export function isPristineDb(db: DatabaseSync): boolean {
+  const counts = db
+    .prepare("SELECT (SELECT COUNT(*) FROM customers) AS customers, (SELECT COUNT(*) FROM entries) AS entries, (SELECT COUNT(*) FROM stock_movements) AS movements")
+    .get() as unknown as { customers: number; entries: number; movements: number };
+  if (counts.customers > 0 || counts.entries > 0 || counts.movements > 0) return false;
+  const items = db.prepare("SELECT name, name_norm, unit, price_paise, stock_qty FROM items ORDER BY id ASC").all() as unknown as {
+    name: string;
+    name_norm: string;
+    unit: string;
+    price_paise: number;
+    stock_qty: number;
+  }[];
+  if (items.length === 0) return true;
+  if (items.length !== SEED_ITEMS.length) return false;
+  return SEED_ITEMS.every((seed, index) => {
+    const row = items[index];
+    return (
+      row !== undefined &&
+      row.name === seed.name &&
+      row.name_norm === normName(seed.name) &&
+      row.unit === seed.unit &&
+      row.price_paise === seed.pricePaise &&
+      row.stock_qty === seed.qty
+    );
+  });
+}
+
+export type CustomerMatch =
+  | { kind: "none" }
+  | { kind: "exact"; customer: CustomerRow }
+  | { kind: "prefix"; customer: CustomerRow }
+  | { kind: "phonetic"; customer: CustomerRow }
+  | { kind: "multiple"; customers: CustomerRow[] };
+
+function customerWordKeys(name: string): string[] {
+  return name
+    .trim()
+    .split(/\s+/)
+    .map((part) => customerKey(part))
+    .filter((key) => key !== "");
+}
+
+function nameStartsWithWords(savedName: string, spokenWords: string[]): boolean {
+  const savedWords = customerWordKeys(savedName);
+  if (spokenWords.length === 0 || savedWords.length < spokenWords.length) return false;
+  for (let index = 0; index < spokenWords.length; index += 1) {
+    if (savedWords[index] !== spokenWords[index]) return false;
+  }
+  return true;
+}
+
+export function matchCustomers(db: DatabaseSync, name: string): CustomerMatch {
   const key = customerKey(name);
-  if (key === "") return undefined;
+  if (key === "") return { kind: "none" };
   const rows = db.prepare("SELECT id, name FROM customers ORDER BY id ASC").all() as unknown as CustomerRow[];
-  const exact = rows.find((row) => customerKey(row.name) === key);
-  if (exact) return exact;
+  const exact = rows.filter((row) => customerKey(row.name) === key);
+  if (exact.length === 1) return { kind: "exact", customer: exact[0]! };
+  if (exact.length > 1) return { kind: "multiple", customers: exact };
+  const spokenWords = customerWordKeys(name);
+  const prefixMatches = rows.filter((row) => nameStartsWithWords(row.name, spokenWords));
+  if (prefixMatches.length === 1) return { kind: "prefix", customer: prefixMatches[0]! };
+  if (prefixMatches.length > 1) return { kind: "multiple", customers: prefixMatches };
   const phonetic = phoneticKey(key);
-  if (phonetic === "") return undefined;
-  const matches = rows.filter((row) => phoneticKey(customerKey(row.name)) === phonetic);
-  return matches.length === 1 ? matches[0] : undefined;
+  if (phonetic === "") return { kind: "none" };
+  const soundMatches = rows.filter((row) => phoneticKey(customerKey(row.name)) === phonetic);
+  if (soundMatches.length === 1) return { kind: "phonetic", customer: soundMatches[0]! };
+  if (soundMatches.length > 1) return { kind: "multiple", customers: soundMatches };
+  return { kind: "none" };
+}
+
+function findCustomer(db: DatabaseSync, name: string): CustomerRow | undefined {
+  const match = matchCustomers(db, name);
+  if (match.kind === "exact" || match.kind === "prefix" || match.kind === "phonetic") return match.customer;
+  return undefined;
 }
 
 export function findCustomerByName(db: DatabaseSync, name: string): CustomerRow | null {
   return findCustomer(db, name) ?? null;
 }
 
-function findOrCreateCustomer(db: DatabaseSync, name: string): CustomerRow {
-  const found = findCustomer(db, name);
-  if (found) return found;
+function findOrCreateCustomer(db: DatabaseSync, name: string, forceNew = false): CustomerRow {
   const clean = name.trim();
+  if (!forceNew) {
+    const match = matchCustomers(db, clean);
+    if (match.kind === "exact" || match.kind === "prefix") return match.customer;
+    if (match.kind === "multiple") {
+      throw new Error("customer_ambiguous:" + match.customers.map((row) => row.name).join("|"));
+    }
+    if (match.kind === "phonetic") {
+      throw new Error("customer_phonetic:" + match.customer.name + "|" + clean);
+    }
+  } else {
+    const key = customerKey(clean);
+    const rows = db.prepare("SELECT id, name FROM customers ORDER BY id ASC").all() as unknown as CustomerRow[];
+    const exact = rows.find(
+      (row) => (key !== "" && customerKey(row.name) === key) || normName(row.name) === normName(clean),
+    );
+    if (exact) return exact;
+  }
   const info = db.prepare("INSERT INTO customers (name, name_norm) VALUES (?, ?)").run(clean, normName(clean));
   return { id: Number(info.lastInsertRowid), name: clean };
 }
@@ -758,7 +840,7 @@ export function addCreditEntry(db: DatabaseSync, input: CreditEntryInput): Credi
   if (customerName === "" && !fullyPaid) throw new Error("customer_required");
   db.exec("BEGIN");
   try {
-    const customer = customerName === "" ? null : findOrCreateCustomer(db, customerName);
+    const customer = customerName === "" ? null : findOrCreateCustomer(db, customerName, input.newCustomer === true);
     const kind = fullyPaid ? "cash_sale" : "credit";
     const info = db
       .prepare("INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance) VALUES (?, ?, ?, ?, ?)")
@@ -862,43 +944,103 @@ export function findItemStock(db: DatabaseSync, name: string): StockRow | null {
   return { name: row.name, unit: row.unit, qty: row.stock_qty, price_paise: row.price_paise };
 }
 
+interface ResolvedStockIn {
+  existing: ItemRow | null;
+  name: string;
+  unit: string;
+  addQty: number;
+  newQty: number;
+  pricePaise: number;
+}
+
+function storageUnitFor(spokenUnit: string): string {
+  const spec = UNIT_SPECS[normName(spokenUnit)];
+  if (spec === undefined) return spokenUnit.trim();
+  if (spec.dimension === "mass") return "kg";
+  if (spec.dimension === "volume") return "litre";
+  return "piece";
+}
+
+function defaultPriceUnit(spokenUnit: string): string {
+  const spec = UNIT_SPECS[normName(spokenUnit)];
+  if (spec === undefined) return spokenUnit.trim();
+  if (spec.dimension === "mass") return "kg";
+  if (spec.dimension === "volume") return "litre";
+  return spokenUnit.trim();
+}
+
+function pricePerItemUnit(name: string, pricePaise: number, priceUnit: string, itemUnit: string): number {
+  const perPriceUnit = convertQty(1, priceUnit, itemUnit);
+  if (perPriceUnit === null) throw new Error(`unit_mismatch:${name}:${itemUnit}:${priceUnit}`);
+  if (perPriceUnit <= 0) throw new Error("bad_args");
+  return Math.round(pricePaise / perPriceUnit);
+}
+
+function resolveStockIn(db: DatabaseSync, input: StockInInput): ResolvedStockIn {
+  const existing = findItem(db, input.item);
+  const spokenPrice = input.unitPricePaise !== null && input.unitPricePaise > 0 ? input.unitPricePaise : null;
+  const priceUnit = input.priceUnit ?? defaultPriceUnit(input.unit);
+  if (existing) {
+    const qty = itemQty(existing, input.qty, input.unit);
+    const price = spokenPrice === null ? existing.price_paise : pricePerItemUnit(existing.name, spokenPrice, priceUnit, existing.unit);
+    return {
+      existing,
+      name: existing.name,
+      unit: existing.unit,
+      addQty: qty,
+      newQty: roundQty(existing.stock_qty + qty),
+      pricePaise: price,
+    };
+  }
+  const clean = input.item.trim();
+  const unit = storageUnitFor(input.unit);
+  const qty = convertQty(input.qty, input.unit, unit);
+  if (qty === null) throw new Error(`unit_mismatch:${clean}:${unit}:${input.unit}`);
+  const price = spokenPrice === null ? 0 : pricePerItemUnit(clean, spokenPrice, priceUnit, unit);
+  return { existing: null, name: clean, unit, addQty: roundQty(qty), newQty: roundQty(qty), pricePaise: price };
+}
+
+export function stockInPriceChange(
+  db: DatabaseSync,
+  input: StockInInput,
+): { name: string; oldPaise: number; newPaise: number } | null {
+  const resolved = resolveStockIn(db, input);
+  if (resolved.existing === null) return null;
+  const oldPaise = resolved.existing.price_paise;
+  if (oldPaise <= 0 || resolved.pricePaise <= 0) return null;
+  if (Math.abs(resolved.pricePaise - oldPaise) / oldPaise <= 0.5) return null;
+  return { name: resolved.name, oldPaise, newPaise: resolved.pricePaise };
+}
+
 export function recordStockIn(db: DatabaseSync, input: StockInInput): StockResult {
   db.exec("BEGIN");
   try {
     const reason = "stock_in: " + input.rawUtterance;
-    const existing = findItem(db, input.item);
-    if (existing) {
-      const qty = itemQty(existing, input.qty, input.unit);
-      const newQty = roundQty(existing.stock_qty + qty);
-      let newPrice = existing.price_paise;
-      if (input.unitPricePaise !== null) {
-        const perSpokenUnit = itemQty(existing, 1, input.unit);
-        if (perSpokenUnit <= 0) throw new Error("bad_args");
-        newPrice = Math.round(input.unitPricePaise / perSpokenUnit);
-      }
-      db.prepare("UPDATE items SET stock_qty = ?, price_paise = ? WHERE id = ?").run(newQty, newPrice, existing.id);
-      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(existing.id, qty, reason);
-      db.exec("COMMIT");
-      return { name: existing.name, unit: existing.unit, qty: newQty, pricePaise: newPrice };
+    const resolved = resolveStockIn(db, input);
+    if (resolved.existing) {
+      db.prepare("UPDATE items SET stock_qty = ?, price_paise = ? WHERE id = ?").run(
+        resolved.newQty,
+        resolved.pricePaise,
+        resolved.existing.id,
+      );
+      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(
+        resolved.existing.id,
+        resolved.addQty,
+        reason,
+      );
+    } else {
+      const info = db
+        .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, ?, ?)")
+        .run(resolved.name, normName(resolved.name), resolved.unit, resolved.pricePaise, resolved.newQty);
+      const itemId = Number(info.lastInsertRowid);
+      db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(
+        itemId,
+        resolved.addQty,
+        reason,
+      );
     }
-    const clean = input.item.trim();
-    let unit = input.unit.trim();
-    let qty = input.qty;
-    let price = input.unitPricePaise ?? 0;
-    // Store dozen-priced goods per piece when the price divides evenly, so a
-    // later per-piece sale is not charged the dozen price.
-    if (normName(unit) === "dozen" && price > 0 && price % 12 === 0) {
-      qty = roundQty(qty * 12);
-      price = price / 12;
-      unit = "piece";
-    }
-    const info = db
-      .prepare("INSERT INTO items (name, name_norm, unit, price_paise, stock_qty) VALUES (?, ?, ?, ?, ?)")
-      .run(clean, normName(clean), unit, price, qty);
-    const itemId = Number(info.lastInsertRowid);
-    db.prepare("INSERT INTO stock_movements (item_id, delta_qty, reason) VALUES (?, ?, ?)").run(itemId, qty, reason);
     db.exec("COMMIT");
-    return { name: clean, unit, qty, pricePaise: price };
+    return { name: resolved.name, unit: resolved.unit, qty: resolved.newQty, pricePaise: resolved.pricePaise };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -1019,40 +1161,74 @@ export function correctLastEntry(db: DatabaseSync, input: CorrectEntryInput): Co
             ORDER BY ei.id ASC`,
         )
         .all(original.id) as unknown as { item_id: number; qty: number; unit: string; name: string }[];
+      const oldQty = new Map<number, number>();
       for (const oldItem of oldItems) {
-        db.prepare("UPDATE items SET stock_qty = stock_qty + ? WHERE id = ?").run(oldItem.qty, oldItem.item_id);
+        oldQty.set(oldItem.item_id, (oldQty.get(oldItem.item_id) ?? 0) + oldItem.qty);
       }
-      const itemsToUse: ItemInput[] =
-        input.newItems ?? oldItems.map((oldItem) => ({ name: oldItem.name, qty: oldItem.qty, unit: oldItem.unit }));
-      // Reprice from the catalog when the shopkeeper fixed a quantity without
-      // speaking a new total, otherwise the old amount would stick to new qty.
-      const repriced = input.newTotalPaise === undefined && input.newItems !== undefined ? catalogTotal(db, input.newItems) : null;
-      const total = input.newTotalPaise ?? repriced ?? original.amount_paise;
+      const effective = new Map<number, { row: ItemRow; qty: number }>();
+      for (const [itemId, qty] of oldQty) {
+        const row = db.prepare("SELECT * FROM items WHERE id = ?").get(itemId) as ItemRow | undefined;
+        if (row === undefined) throw new Error("unknown_product:" + itemId);
+        effective.set(itemId, { row, qty });
+      }
+      const touchedIds = new Set<number>();
+      for (const removeName of input.removeItems ?? []) {
+        const row = findItem(db, removeName);
+        if (!row) throw new Error("unknown_product:" + removeName);
+        if (!effective.has(row.id)) throw new Error("item_not_in_entry:" + row.name);
+        effective.delete(row.id);
+        touchedIds.add(row.id);
+      }
+      for (const newItem of input.newItems ?? []) {
+        const row = findItem(db, newItem.name);
+        if (!row) throw new Error("unknown_product:" + newItem.name);
+        const qty = itemQty(row, newItem.qty, newItem.unit);
+        effective.set(row.id, { row, qty });
+        touchedIds.add(row.id);
+      }
+      let delta = 0;
+      for (const itemId of touchedIds) {
+        const newLine = effective.get(itemId);
+        const row =
+          newLine?.row ?? (db.prepare("SELECT * FROM items WHERE id = ?").get(itemId) as unknown as ItemRow);
+        delta += Math.round((newLine?.qty ?? 0) * row.price_paise) - Math.round((oldQty.get(itemId) ?? 0) * row.price_paise);
+      }
+      let total: number;
+      if (input.newTotalPaise !== undefined) {
+        total = input.newTotalPaise;
+      } else if (input.newItems !== undefined || input.removeItems !== undefined) {
+        total = original.amount_paise + delta;
+        if (total <= 0) throw new Error("total_required");
+      } else {
+        total = original.amount_paise;
+      }
       const paid = input.newPaidPaise ?? (original.kind === "cash_sale" ? total : original.paid_paise);
-      if (!Number.isInteger(total) || total <= 0 || !Number.isInteger(paid) || paid < 0 || paid > total) {
-        throw new Error("bad_args");
+      if (!Number.isInteger(total) || total <= 0) throw new Error("total_required");
+      if (!Number.isInteger(paid) || paid < 0 || paid > total) {
+        throw new Error(paid > total ? `paid_exceeds_total:${paid}:${total}` : "bad_args");
       }
       const kind = total - paid > 0 ? "credit" : "cash_sale";
+      for (const oldItem of oldItems) {
+        db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty + ?, 6) WHERE id = ?").run(oldItem.qty, oldItem.item_id);
+      }
       const info = db
         .prepare(
           "INSERT INTO entries (customer_id, kind, amount_paise, paid_paise, raw_utterance, reverses_entry_id) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .run(original.customer_id, kind, total, paid, input.rawUtterance, original.id);
       newEntryId = Number(info.lastInsertRowid);
-      for (const item of itemsToUse) {
-        const row = findItem(db, item.name);
-        if (!row) throw new Error("unknown_product:" + item.name);
-        const qty = itemQty(row, item.qty, item.unit);
-        if (row.stock_qty < qty) {
+      for (const line of effective.values()) {
+        const row = db.prepare("SELECT * FROM items WHERE id = ?").get(line.row.id) as unknown as ItemRow;
+        if (row.stock_qty < line.qty) {
           throw new Error("insufficient_stock:" + row.name + ":" + row.stock_qty + ":" + row.unit);
         }
         db.prepare("INSERT INTO entry_items (entry_id, item_id, qty, unit) VALUES (?, ?, ?, ?)").run(
           newEntryId,
           row.id,
-          qty,
+          line.qty,
           row.unit,
         );
-        db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty - ?, 6) WHERE id = ?").run(qty, row.id);
+        db.prepare("UPDATE items SET stock_qty = ROUND(stock_qty - ?, 6) WHERE id = ?").run(line.qty, row.id);
       }
       resultKind = kind;
       resultTotal = total;

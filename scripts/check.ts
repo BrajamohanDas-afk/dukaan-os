@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import {
   addCreditEntry,
   adjustStock,
@@ -15,13 +18,16 @@ import {
   getStockFor,
   getUdhaar,
   getUdhaarFor,
+  isPristineDb,
   lastEntryContext,
+  matchCustomers,
   ledgerSnapshot,
   openDb,
   recordPayment,
   recordStockIn,
   seedIfEmpty,
   setItemPrice,
+  stockInPriceChange,
   suggestCatalogItem,
 } from "../src/db.ts";
 
@@ -157,7 +163,8 @@ const stockInNewNoPrice = recordStockIn(fresh, {
   unitPricePaise: null,
   rawUtterance: "2 masala aaya",
 });
-assert.deepEqual(stockInNewNoPrice, { name: "Masala", unit: "pack", qty: 2, pricePaise: 0 });
+// A1: new count products are stored in the canonical piece unit.
+assert.deepEqual(stockInNewNoPrice, { name: "Masala", unit: "piece", qty: 2, pricePaise: 0 });
 const movements = fresh
   .prepare("SELECT delta_qty, reason FROM stock_movements ORDER BY id ASC")
   .all() as unknown as { delta_qty: number; reason: string }[];
@@ -272,8 +279,11 @@ assert.throws(
   () => correctLastEntry(guardDb, { newItems: [{ name: "mystery", qty: 1, unit: "kg" }], rawUtterance: "bad" }),
   /unknown_product:mystery/,
 );
-assert.throws(() => correctLastEntry(guardDb, { newTotalPaise: 0, rawUtterance: "bad" }), /bad_args/);
-assert.throws(() => correctLastEntry(guardDb, { newTotalPaise: 1000, newPaidPaise: 2000, rawUtterance: "bad" }), /bad_args/);
+assert.throws(() => correctLastEntry(guardDb, { newTotalPaise: 0, rawUtterance: "bad" }), /total_required/);
+assert.throws(
+  () => correctLastEntry(guardDb, { newTotalPaise: 1000, newPaidPaise: 2000, rawUtterance: "bad" }),
+  /paid_exceeds_total:2000:1000/,
+);
 assert.throws(() => correctLastEntry(guardDb, { customer: "nobody", rawUtterance: "bad" }), /no_entry/);
 const guardRow = guardDb
   .prepare("SELECT status, amount_paise FROM entries WHERE id = 1")
@@ -999,6 +1009,256 @@ assert.equal(cashFixRow.paid_paise, 5500);
 assert.equal(cashFixRow.kind, "cash_sale");
 cashFixDb.close();
 
+// A1: stock-in price_unit conversion and default price bases
+const a1Db = openDb(":memory:");
+seedIfEmpty(a1Db);
+const quintalDefault = recordStockIn(a1Db, {
+  item: "Rice",
+  qty: 1,
+  unit: "quintal",
+  unitPricePaise: 5500,
+  rawUtterance: "1 quintal rice 55 rupaye kilo",
+});
+assert.deepEqual({ ...quintalDefault }, { name: "Rice", unit: "kg", qty: 125, pricePaise: 5500 });
+assert.equal(findItemStock(a1Db, "Rice")?.price_paise, 5500);
+const gramDefault = recordStockIn(a1Db, {
+  item: "Sugar",
+  qty: 500,
+  unit: "gram",
+  unitPricePaise: 4500,
+  rawUtterance: "500 gram sugar 45 rupaye kilo",
+});
+assert.equal(gramDefault.unit, "kg");
+assert.equal(gramDefault.qty, 15.5);
+assert.equal(gramDefault.pricePaise, 4500);
+const quintalExplicit = recordStockIn(a1Db, {
+  item: "Rice",
+  qty: 1,
+  unit: "quintal",
+  unitPricePaise: 5500,
+  priceUnit: "quintal",
+  rawUtterance: "1 quintal rice 55 rupaye quintal",
+});
+assert.equal(quintalExplicit.pricePaise, 55);
+const eggDozen = recordStockIn(a1Db, {
+  item: "Eggs",
+  qty: 2,
+  unit: "dozen",
+  unitPricePaise: 7200,
+  rawUtterance: "2 dozen eggs 72 rupees dozen",
+});
+assert.deepEqual({ ...eggDozen }, { name: "Eggs", unit: "piece", qty: 24, pricePaise: 600 });
+const priceChange = stockInPriceChange(a1Db, {
+  item: "Sugar",
+  qty: 1,
+  unit: "kg",
+  unitPricePaise: 10000,
+  rawUtterance: "sugar 100",
+});
+assert.deepEqual(priceChange, { name: "Sugar", oldPaise: 4500, newPaise: 10000 });
+assert.equal(
+  stockInPriceChange(a1Db, { item: "Sugar", qty: 1, unit: "kg", unitPricePaise: 5000, rawUtterance: "sugar 50" }),
+  null,
+);
+assert.equal(
+  stockInPriceChange(a1Db, { item: "Sugar", qty: 1, unit: "kg", unitPricePaise: 0, rawUtterance: "sugar no price" }),
+  null,
+);
+a1Db.close();
+
+// A2: first-name matching across scripts, ambiguity, new-customer override
+const a2Db = openDb(":memory:");
+seedIfEmpty(a2Db);
+addCreditEntry(a2Db, { customer: "Ramesh Kumar", items: [], totalPaise: 10000, paidPaise: 0, rawUtterance: "seed" });
+addCreditEntry(a2Db, { customer: "Sunita Sharma", items: [], totalPaise: 5000, paidPaise: 0, rawUtterance: "seed" });
+assert.equal(matchCustomers(a2Db, "Ramesh").kind, "prefix");
+assert.equal(findCustomerByName(a2Db, "Ramesh")?.name, "Ramesh Kumar");
+assert.equal(findCustomerByName(a2Db, "रमेश")?.name, "Ramesh Kumar");
+const prefixSale = addCreditEntry(a2Db, {
+  customer: "Ramesh",
+  items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  totalPaise: 4500,
+  paidPaise: 0,
+  rawUtterance: "Ramesh ko cheeni",
+});
+assert.equal(prefixSale.customer, "Ramesh Kumar");
+assert.equal(prefixSale.balancePaise, 14500);
+const customerCountA2 = a2Db.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+assert.equal(customerCountA2.n, 2);
+addCreditEntry(a2Db, { customer: "Ramesh Sharma", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+assert.equal(matchCustomers(a2Db, "Ramesh").kind, "multiple");
+assert.throws(
+  () =>
+    addCreditEntry(a2Db, {
+      customer: "Ramesh",
+      items: [],
+      totalPaise: 1000,
+      paidPaise: 0,
+      rawUtterance: "ambiguous",
+    }),
+  /customer_ambiguous:Ramesh Kumar\|Ramesh Sharma/,
+);
+const explicitNew = addCreditEntry(a2Db, {
+  customer: "Ramesh",
+  newCustomer: true,
+  items: [],
+  totalPaise: 2000,
+  paidPaise: 0,
+  rawUtterance: "new customer Ramesh",
+});
+assert.equal(explicitNew.customer, "Ramesh");
+assert.equal(explicitNew.balancePaise, 2000);
+// cross-script spelling is a direct match, not sound-only
+const scriptMatch = matchCustomers(a2Db, "सुनीता");
+assert.equal(scriptMatch.kind, "prefix");
+assert.equal(scriptMatch.customer.name, "Sunita Sharma");
+// B6: similar-sounding but differently spelled name asks instead of merging
+addCreditEntry(a2Db, { customer: "Vijaya", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "seed" });
+assert.equal(matchCustomers(a2Db, "Vijay").kind, "phonetic");
+assert.throws(
+  () => addCreditEntry(a2Db, { customer: "Vijay", items: [], totalPaise: 1000, paidPaise: 0, rawUtterance: "vijay" }),
+  /customer_phonetic:Vijaya\|Vijay/,
+);
+a2Db.close();
+
+// A4: item-level corrections keep the rest of the bill and adjust the total
+const a4Db = openDb(":memory:");
+seedIfEmpty(a4Db);
+const a4Sale = addCreditEntry(a4Db, {
+  customer: "Ramesh",
+  items: [
+    { name: "Rice", qty: 2, unit: "kg" },
+    { name: "Oil", qty: 1, unit: "litre" },
+  ],
+  totalPaise: 25000,
+  paidPaise: 0,
+  rawUtterance: "2 kg rice 1 litre oil 250",
+});
+const a4Fix = correctLastEntry(a4Db, {
+  customer: "Ramesh",
+  newItems: [{ name: "Rice", qty: 1, unit: "kg" }],
+  rawUtterance: "rice 1 kg",
+});
+assert.equal(a4Fix.totalPaise, 19500);
+assert.equal(a4Fix.balancePaise, 19500);
+assert.equal(findItemStock(a4Db, "Rice")?.qty, 24);
+assert.equal(findItemStock(a4Db, "Oil")?.qty, 11);
+const a4Items = a4Db
+  .prepare(
+    `SELECT i.name AS name, ei.qty AS qty, ei.unit AS unit
+       FROM entry_items ei JOIN items i ON i.id = ei.item_id
+      WHERE ei.entry_id = ? ORDER BY i.name`,
+  )
+  .all(a4Fix.newEntryId) as unknown as { name: string; qty: number; unit: string }[];
+assert.deepEqual(
+  a4Items.map((row) => ({ name: row.name, qty: row.qty, unit: row.unit })),
+  [
+    { name: "Oil", qty: 1, unit: "litre" },
+    { name: "Rice", qty: 1, unit: "kg" },
+  ],
+);
+const a4Remove = correctLastEntry(a4Db, {
+  customer: "Ramesh",
+  removeItems: ["Oil"],
+  rawUtterance: "oil hata do",
+});
+assert.equal(a4Remove.totalPaise, 5500);
+assert.equal(findItemStock(a4Db, "Oil")?.qty, 12);
+const a4Swap = correctLastEntry(a4Db, {
+  customer: "Ramesh",
+  removeItems: ["Rice"],
+  newItems: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  rawUtterance: "rice ki jagah sugar",
+});
+assert.equal(a4Swap.totalPaise, 4500);
+assert.equal(findItemStock(a4Db, "Rice")?.qty, 25);
+assert.equal(findItemStock(a4Db, "Sugar")?.qty, 14);
+assert.throws(
+  () => correctLastEntry(a4Db, { customer: "Ramesh", removeItems: ["Oil"], rawUtterance: "oil hatao" }),
+  /item_not_in_entry:Oil/,
+);
+const zeroDb = openDb(":memory:");
+seedIfEmpty(zeroDb);
+const zeroSale = addCreditEntry(zeroDb, {
+  customer: "Ramesh",
+  items: [{ name: "Flour", qty: 1, unit: "kg" }],
+  totalPaise: 4000,
+  paidPaise: 0,
+  rawUtterance: "flour 40",
+});
+assert.ok(zeroSale.entryId > 0);
+assert.throws(
+  () => correctLastEntry(zeroDb, { customer: "Ramesh", removeItems: ["Flour"], rawUtterance: "flour hatao" }),
+  /total_required/,
+);
+zeroDb.close();
+// B4: part-paid correction that would leave paid > total
+const b4Db = openDb(":memory:");
+seedIfEmpty(b4Db);
+addCreditEntry(b4Db, {
+  customer: "Ramesh",
+  items: [{ name: "Rice", qty: 2, unit: "kg" }],
+  totalPaise: 11000,
+  paidPaise: 8000,
+  rawUtterance: "2 kg rice 110, 80 paid",
+});
+assert.throws(
+  () => correctLastEntry(b4Db, { customer: "Ramesh", newItems: [{ name: "Rice", qty: 1, unit: "kg" }], rawUtterance: "1 kg" }),
+  /paid_exceeds_total:8000:5500/,
+);
+b4Db.close();
+a4Db.close();
+
+// A5: pristine detection and seed-demo --if-empty protects real data
+const pristineDb = openDb(":memory:");
+assert.equal(isPristineDb(pristineDb), true);
+seedIfEmpty(pristineDb);
+assert.equal(isPristineDb(pristineDb), true);
+addCreditEntry(pristineDb, {
+  items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+  totalPaise: 4500,
+  paidPaise: 4500,
+  rawUtterance: "walk-in cash",
+});
+assert.equal(isPristineDb(pristineDb), false);
+pristineDb.close();
+const changedPriceDb = openDb(":memory:");
+seedIfEmpty(changedPriceDb);
+setItemPrice(changedPriceDb, "Sugar", 4700);
+assert.equal(isPristineDb(changedPriceDb), false);
+changedPriceDb.close();
+
+mkdirSync("tmp", { recursive: true });
+const seedDbPath = join("tmp", `audit-seed-${process.pid}.db`);
+rmSync(seedDbPath, { force: true });
+{
+  const seedDb = openDb(seedDbPath);
+  seedIfEmpty(seedDb);
+  addCreditEntry(seedDb, {
+    items: [{ name: "Sugar", qty: 1, unit: "kg" }],
+    totalPaise: 4500,
+    paidPaise: 4500,
+    rawUtterance: "walk-in cash",
+  });
+  seedDb.close();
+  const result = spawnSync(process.execPath, ["scripts/seed-demo.ts", "--if-empty"], {
+    env: { ...process.env, DUKAAN_DB_PATH: seedDbPath },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes("skipped"), result.stdout);
+  const reopened = openDb(seedDbPath);
+  const count = reopened.prepare("SELECT COUNT(*) AS n FROM entries").get() as unknown as { n: number };
+  assert.equal(count.n, 1);
+  const customerCount = reopened.prepare("SELECT COUNT(*) AS n FROM customers").get() as unknown as { n: number };
+  assert.equal(customerCount.n, 0);
+  reopened.close();
+}
+rmSync(seedDbPath, { force: true });
+rmSync(`${seedDbPath}-wal`, { force: true });
+rmSync(`${seedDbPath}-shm`, { force: true });
+
+console.log("wave A ledger fixes ok");
 console.log("unit and product fixes ok");
 console.log("ledger check ok");
 db.close();
