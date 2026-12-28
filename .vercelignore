@@ -1,0 +1,16 @@
+/.env
+/.env.*
+/data
+/tmp
+/docs
+/scripts
+/src
+/demo
+/node_modules
+/.vercel
+/*.md
+/AGENTS.md
+/render.yaml
+/package.json
+/package-lock.json
+/tsconfig.json
