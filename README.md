@@ -6,6 +6,10 @@ A shopkeeper speaks while packing a bag: *"Ramesh ke khate mein 2 kilo aata aur 
 
 Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 
+**Live:** [dukaan-os-dun.vercel.app](https://dukaan-os-dun.vercel.app) · [Open the voice khata workspace](https://dukaan-os-dun.vercel.app/app) · [Render API health](https://dukaan-os.onrender.com/api/health)
+
+The live workspace asks for the shop PIN (`DUKAAN_PIN`).
+
 ## Features
 
 - **Hold-to-talk voice loop**: browser mic -> server `/api/voice` -> speech-to-text -> tool call -> spoken confirmation with transcript, timings and audio playback.
@@ -114,6 +118,14 @@ Two static pages served by `src/server.ts`, with no build step and an unchanged 
 
 A fresh database file is seeded only with the six catalog items. `npm run seed:demo` loads 14 customers, 6 stock items and 8 entries today into the configured database (`data/dukaan.db`, or `DUKAAN_DB_PATH` if set). **It clears every table first**, so do not run it against data you want to keep.
 
+## Live deployment
+
+- **Frontend (Vercel):** `https://dukaan-os-dun.vercel.app` serves the static `public/` pages from Vercel's CDN.
+- **Backend (Render):** `https://dukaan-os.onrender.com` runs `src/server.ts` with SQLite in Singapore (`render.yaml`), health check `/api/health`.
+- **API proxy:** `vercel.json` rewrites `/api/*` to the Render backend, so `/app` and the voice console work from the Vercel URL.
+- **Required Render env:** `SARVAM_API_KEY`, `DUKAAN_PIN` (6+ chars); optional `DUKAAN_DAILY_VOICE_LIMIT` (default 300).
+- **Free plan note:** Render free sleeps after 15 minutes idle and resets `data/dukaan.db` on restart/redeploy/spin-down, so the hosted workspace reseeds demo data. Local runs or a paid persistent disk keep real ledger data.
+
 Screenshots from the final build:
 
 | Landing desktop (1440×900) | Landing mobile (390×844) |
@@ -175,8 +187,8 @@ Audio is synthetic speech from the same text-to-speech helper, not recorded shop
 ## Limits
 
 - **Synthetic-voice evaluation**: input audio is clean text-to-speech output, so accuracy and latency do not capture microphone noise, accents or real shop acoustics.
-- **Single shop**: one local ledger file, one language-independent catalog; no shops, staff or roles.
-- **Local app**: the app runs locally and saves its data in `data/dukaan.db` (override with `DUKAAN_DB_PATH`); no sync, backup or multi-device access. `render.yaml` and `vercel.json` are optional deploy configuration only; no hosted site is currently running.
+- **Single shop**: one SQLite ledger file, one language-independent catalog; no shops, staff or roles.
+- **Deployment**: live at `https://dukaan-os-dun.vercel.app` (Vercel static frontend) with API on `https://dukaan-os.onrender.com` (Render free web service, configured in `render.yaml` and proxied by `vercel.json`). Data is saved in `data/dukaan.db` (override with `DUKAAN_DB_PATH`); on Render free the filesystem is ephemeral and resets on restart/spin-down, and there is no sync or multi-device backup.
 - **Single shared PIN**: the server protects `/api/ledger` and `/api/voice` with one shop PIN (`DUKAAN_PIN`), not individual user accounts or roles; an overall daily voice cap is set by `DUKAAN_DAILY_VOICE_LIMIT`.
 - **Network failures**: Sarvam calls time out; speech-to-text and intent retry once, and voice output failure returns HTTP 200 with the text and `audio_failed: true` instead of failing the write. Chat errors still return HTTP 500 with a plain message logged on the server; there is no offline queue.
 - **Bookkeeping aid**: balances are a memory aid for the shopkeeper, not accounting or tax advice.
