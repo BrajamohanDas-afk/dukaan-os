@@ -10,7 +10,17 @@ Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 
 This is an open demo built for the Sarvam Year-End Hackathon 2026. There is no login. Open the link and try it with the sample data. Everyone shares the same sample shop, so please don't enter real customer details. The data resets when the free server restarts, and the first load can take about a minute. Voice use is limited to protect the API credits.
 
-**Demo video:** ask me for the link.
+**Demo video:** [Watch the demo](https://drive.google.com/file/d/1xzjfd7nwQfRAPOpO5N1IMoUdk8VykYDR/view)
+
+## Sarvam products used
+
+| Product | Model in code | What it does here |
+|---|---|---|
+| Saaras | `saaras:v4` | Turns the shopkeeper's speech into text |
+| Sarvam Prism | `sarvam-prism` | Decides what kind of request it is |
+| Sarvam 105B | `sarvam-105b-conversations` | Picks the right action and fills in the details |
+| Mayura | `mayura:v1` | Translates the reply |
+| Bulbul | `bulbul:v4-flash` (Hindi, English), `bulbul:v3` (other languages) | Speaks the reply |
 
 ## Features
 
@@ -142,7 +152,7 @@ Landing/workspace design process: Impeccable + unslop by @heydamir (CC BY 4.0).
 
 ## Evaluation
 
-Recorded synthetic-voice run (2026-12-26, commit `6b1f738`, before the audit's 5 added cases and rupee tool fields): **tool accuracy 33/33**, **write-field exact match 21/22**, latency **p50 1718 ms, p95 3071 ms**. Full generated report: [`docs/eval-report.md`](docs/eval-report.md). The audit branch has 40 cases and must be rerun with `npm run eval -- --write`; these recorded numbers were not edited by hand.
+Recorded synthetic-voice run (2026-12-26, commit `6b1f738`): **tool accuracy 33/33**, **write-field exact match 21/22**, latency **p50 1718 ms, p95 3071 ms**. Full generated report: [`docs/eval-report.md`](docs/eval-report.md). The test set has since grown to 40 cases. These numbers are from the 33-case run.
 
 | # | lang | text | expected tool | got tool | fields ok | ms |
 |---:|---|---|---|---|---|---:|
