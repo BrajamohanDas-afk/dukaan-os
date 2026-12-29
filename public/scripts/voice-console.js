@@ -5,7 +5,7 @@
 
 const TARGET_SAMPLE_RATE = 16000;
 const BAR_COUNT = 40;
-const MAX_RECORD_MS = 60000;
+const MAX_RECORD_MS = 20000;
 const CAPTURE_BUFFER_SIZE = 1024;
 const RECORD_TAIL_MS = 200;
 const MIN_SAMPLES = 1600; // about 100 ms at 16 kHz
@@ -35,44 +35,16 @@ const ENTRY_WRITE_TOOLS = new Set([
   "clear_stock",
 ]);
 
-let pinPromptCancelled = false;
-
-export async function promptForPin() {
-  const entered = window.prompt("Enter shop PIN to access the khata:");
-  if (entered === null || entered.trim() === "") {
-    pinPromptCancelled = true;
-    return false;
-  }
-  sessionStorage.setItem("dukaan.pin", entered.trim());
-  pinPromptCancelled = false;
-  return true;
-}
-
 export async function fetchWithAuth(url, options = {}) {
-  const { promptOn401 = true, forcePrompt = false, ...fetchOptions } = options;
   let sid = sessionStorage.getItem("dukaan.sid");
   if (!sid) {
     sid = crypto.randomUUID();
     sessionStorage.setItem("dukaan.sid", sid);
   }
-  let lastResponse = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const pin = sessionStorage.getItem("dukaan.pin") || "";
-    const response = await fetch(url, {
-      ...fetchOptions,
-      headers: { ...(fetchOptions.headers || {}), "x-pin": pin, "x-session-id": sid },
-    });
-    lastResponse = response;
-    if (response.status !== 401) {
-      if (response.ok) pinPromptCancelled = false;
-      return response;
-    }
-    sessionStorage.removeItem("dukaan.pin");
-    const mayPrompt = promptOn401 && (forcePrompt || !pinPromptCancelled);
-    if (!mayPrompt) return response;
-    if (!(await promptForPin())) return response;
-  }
-  return lastResponse;
+  return fetch(url, {
+    ...options,
+    headers: { ...(options.headers || {}), "x-session-id": sid },
+  });
 }
 
 export async function fetchVoiceWithRetry(url, options = {}) {
@@ -695,7 +667,6 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
         headers: { "content-type": "audio/wav", "x-recording-id": recordingId },
         body: blob,
         signal,
-        forcePrompt: true,
       });
     } catch (error) {
       if (error && error.name === "AbortError") throw error;
@@ -715,14 +686,11 @@ export function createVoiceConsole({ root, getLanguage, onResult } = {}) {
       if (code === "missing_key") {
         throw new ConsoleError("Voice is not configured on this server. Add SARVAM_API_KEY to .env and restart the server.");
       }
-      if (response.status === 401 || code === "unauthorized") {
-        throw new ConsoleError("That PIN did not match. Try speaking again to re-enter the shop PIN.");
-      }
       if (response.status === 413 || code === "too_large") {
-        throw new ConsoleError(serverMessage || "Recording is too large. Keep it under 5 MB.");
+        throw new ConsoleError(serverMessage || "Recording is too large. Keep it under 1 MB.");
       }
       if (response.status === 429 || code === "rate_limited") {
-        throw new ConsoleError(serverMessage || "Too many requests right now. Wait a minute, then try again.");
+        throw new ConsoleError(serverMessage || "Too many requests. Wait a minute.");
       }
       if (code === "empty_audio") {
         throw new ConsoleError("No audio reached the server. Hold the button, speak, then release.");

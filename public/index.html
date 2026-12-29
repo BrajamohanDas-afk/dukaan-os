@@ -460,7 +460,7 @@
 
         <div class="limits">
           <h3>Limitations</h3>
-          <p>One Bengali eval case returns the customer name in Latin script, so the app asks to confirm a new customer as a safe fallback. Bulk clear-all-stock is supported and asks for yes or no first. One store per SQLite database. The app runs locally and saves its data in data/dukaan.db. Audio is sent to Sarvam for processing and is not stored by the app.</p>
+          <p>One Bengali eval case returns the customer name in Latin script, so the app asks to confirm a new customer as a safe fallback. Bulk clear-all-stock is supported and asks for yes or no first. One store per shared sample SQLite database. The app is hosted on Vercel and Render; the sample data resets when the free Render server restarts. Audio is sent to Sarvam for processing and is not stored by the app. The demo has no login and uses shared sample data, so don't enter real customer details.</p>
         </div>
       </div>
 
@@ -483,7 +483,7 @@
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>
           <div>
             <h3>Key stays on the server</h3>
-            <p>The browser talks to the local Node server; no key in client code.</p>
+            <p>The browser talks to the hosted API on Render through Vercel; no key in client code.</p>
           </div>
         </li>
         <li class="trust-item">
@@ -543,7 +543,7 @@
             <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
           <div class="faq-answer">
-            <p>Yes. Speech, model and voice calls run on Sarvam; the app runs locally and saves its data in data/dukaan.db.</p>
+            <p>Yes. Speech, model and voice calls run on Sarvam. The app is hosted on Vercel and Render with one shared sample SQLite shop; the sample data resets when the free Render server restarts.</p>
           </div>
         </details>
         <details>
@@ -579,7 +579,7 @@
             <svg class="icon faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
           <div class="faq-answer">
-            <p>Not yet. Single-store prototype with one shared shop PIN.</p>
+            <p>This is an open demo with one shared sample shop.</p>
           </div>
         </details>
         <details>

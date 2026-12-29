@@ -1,7 +1,7 @@
 /* Dukaan-OS workspace: ledger stats, khata, stock and recent entries.
    Data comes only from /api/ledger; all API strings enter the DOM as text. */
 
-import { createVoiceConsole, fetchWithAuth, promptForPin } from "./voice-console.js";
+import { createVoiceConsole, fetchWithAuth } from "./voice-console.js";
 
 const LANG_KEY = "dukaan.lang";
 const REFRESH_MS = 2500;
@@ -22,7 +22,6 @@ const els = {
   lang: document.getElementById("lang"),
   ledgerError: document.getElementById("ledger-error"),
   ledgerErrorText: document.getElementById("ledger-error-text"),
-  pinButton: document.getElementById("pin-button"),
   statPending: document.getElementById("stat-pending"),
   statPendingChange: document.getElementById("stat-pending-change"),
   statCustomers: document.getElementById("stat-customers"),
@@ -509,33 +508,16 @@ function showInitialLoadFailure() {
 
 let requestSeq = 0;
 let refreshing = false;
-let pollingPaused = false;
-
-function pausePolling() {
-  pollingPaused = true;
-  window.clearInterval(refreshTimer);
-}
 
 async function refreshLedger(options = {}) {
   const highlight = options.highlight === true;
-  const allowPrompt = options.allowPrompt !== false;
   const seq = ++requestSeq;
   refreshing = true;
   try {
     const response = await fetchWithAuth("/api/ledger", {
       cache: "no-store",
       headers: { accept: "application/json" },
-      promptOn401: allowPrompt,
     });
-    if (response.status === 401) {
-      if (seq === requestSeq) {
-        pausePolling();
-        setLedgerError(true, "Enter the shop PIN to load the khata.");
-        if (els.pinButton) els.pinButton.hidden = false;
-        showInitialLoadFailure();
-      }
-      return;
-    }
     if (!response.ok) throw new Error(`ledger returned ${response.status}`);
     const data = await response.json();
     if (seq !== requestSeq) return;
@@ -543,11 +525,6 @@ async function refreshLedger(options = {}) {
     hasLoaded = true;
     initialFailureShown = false;
     setLedgerError(false);
-    if (els.pinButton) els.pinButton.hidden = true;
-    if (pollingPaused) {
-      pollingPaused = false;
-      startPolling();
-    }
     renderLedger(data, highlight);
   } catch (error) {
     if (seq !== requestSeq) return;
@@ -598,7 +575,7 @@ const voice = createVoiceConsole({
   onResult: (data) => {
     const toolName = data && data.tool && typeof data.tool.name === "string" ? data.tool.name : "";
     const wroteEntry = ENTRY_WRITE_TOOLS.has(toolName) && data.duplicate !== true;
-    void refreshLedger({ highlight: wroteEntry, allowPrompt: false });
+    void refreshLedger({ highlight: wroteEntry });
   },
 });
 
@@ -608,22 +585,12 @@ function startPolling() {
     if (document.hidden) return;
     if (voice.isBusy()) return;
     if (refreshing) return;
-    void refreshLedger({ allowPrompt: false });
+    void refreshLedger();
   }, REFRESH_MS);
 }
 
-if (els.pinButton) {
-  els.pinButton.addEventListener("click", async () => {
-    if (!(await promptForPin())) return;
-    els.pinButton.hidden = true;
-    pollingPaused = false;
-    await refreshLedger({ allowPrompt: false });
-    if (!pollingPaused) startPolling();
-  });
-}
-
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !voice.isBusy() && !pollingPaused) void refreshLedger({ allowPrompt: false });
+  if (!document.hidden && !voice.isBusy()) void refreshLedger();
 });
 
 window.addEventListener("pagehide", (event) => {
@@ -635,9 +602,9 @@ window.addEventListener("pagehide", (event) => {
 });
 
 window.addEventListener("pageshow", (event) => {
-  if (!event.persisted || pollingPaused) return;
+  if (!event.persisted) return;
   startPolling();
-  void refreshLedger({ allowPrompt: false });
+  void refreshLedger();
 });
 
 void refreshLedger();

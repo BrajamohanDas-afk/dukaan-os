@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 
-const TEST_PIN = "482913";
 const tmpDir = "tmp";
 mkdirSync(tmpDir, { recursive: true });
 const dbBase = join(tmpDir, `check-server-${process.pid}`);
@@ -35,6 +34,8 @@ function baseEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.DUKAAN_PIN;
   delete env.DUKAAN_DAILY_VOICE_LIMIT;
+  delete env.SARVAM_API_KEY;
+  delete env.PORT;
   return env;
 }
 
@@ -53,33 +54,17 @@ async function waitForHealth(port: number, child: ReturnType<typeof spawn>, stde
   throw new Error(`server did not become healthy: ${stderr()}`);
 }
 
-// Startup guards: PIN is required and must be at least 6 characters.
-{
-  const noPin = spawnSync(process.execPath, ["src/server.ts"], {
-    env: { ...baseEnv(), DUKAAN_DB_PATH: dbPath, PORT: "0" },
-    encoding: "utf8",
-  });
-  assert.notEqual(noPin.status, 0);
-  assert.ok(`${noPin.stdout}${noPin.stderr}`.includes("DUKAAN_PIN"), "missing-pin message");
-  const shortPin = spawnSync(process.execPath, ["src/server.ts"], {
-    env: { ...baseEnv(), DUKAAN_PIN: "12345", DUKAAN_DB_PATH: dbPath, PORT: "0" },
-    encoding: "utf8",
-  });
-  assert.notEqual(shortPin.status, 0);
-}
 cleanDb();
-
 const port = await freePort();
-const DAILY_LIMIT = 4;
+const DAILY_LIMIT = 3;
 let stderrText = "";
 const child = spawn(process.execPath, ["src/server.ts"], {
   env: {
     ...baseEnv(),
     PORT: String(port),
     DUKAAN_DB_PATH: dbPath,
-    DUKAAN_PIN: TEST_PIN,
     DUKAAN_DAILY_VOICE_LIMIT: String(DAILY_LIMIT),
-    SARVAM_API_KEY: "test-key-never-used",
+    SARVAM_API_KEY: "",
   },
   stdio: ["ignore", "ignore", "pipe"],
 });
@@ -89,54 +74,114 @@ child.stderr?.on("data", (chunk: Buffer) => {
 
 const base = `http://127.0.0.1:${port}`;
 
-async function status(path: string, init: RequestInit = {}): Promise<number> {
+async function request(path: string, init: RequestInit = {}): Promise<{ status: number; body: Record<string, unknown> }> {
   const res = await fetch(`${base}${path}`, { ...init, signal: AbortSignal.timeout(10_000) });
-  await res.arrayBuffer();
-  return res.status;
+  const text = await res.text();
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+  return { status: res.status, body };
+}
+
+async function status(path: string, init: RequestInit = {}): Promise<number> {
+  return (await request(path, init)).status;
 }
 
 try {
   await waitForHealth(port, child, () => stderrText);
 
-  // Public pages and health.
+  // Open server: starts without DUKAAN_PIN, and the ledger works with no headers.
   assert.equal(await status("/api/health"), 200);
+  assert.equal(await status("/api/ledger"), 200);
   const appPage = await fetch(`${base}/app`, { signal: AbortSignal.timeout(5000) });
   assert.equal(appPage.status, 200);
   const appHtml = await appPage.text();
-  assert.ok(appHtml.includes("data/dukaan.db"), "local data notice on /app");
-  assert.ok(!/hosted demo/i.test(appHtml), "no Hosted demo note on /app");
+  assert.ok(appHtml.includes("Hackathon demo"), "hackathon demo note on /app");
 
-  // Auth basics.
-  assert.equal(await status("/api/ledger"), 401);
-  assert.equal(await status("/api/ledger", { headers: { "x-pin": "000000", "x-session-id": "basic-wrong" } }), 401);
-  assert.equal(await status("/api/ledger", { headers: { "x-pin": TEST_PIN, "x-session-id": "basic-ok" } }), 200);
+  // Empty and oversized uploads are rejected without using the daily count.
+  const emptyHeaders = { "x-session-id": "empty-session", "x-forwarded-for": "203.0.113.1" };
+  assert.equal(await status("/api/voice", { method: "POST", headers: emptyHeaders, body: new Uint8Array() }), 400);
+  const oversizedHeaders = { "x-session-id": "oversized-session", "x-forwarded-for": "203.0.113.2" };
+  assert.equal(
+    await status("/api/voice", {
+      method: "POST",
+      headers: oversizedHeaders,
+      body: new Uint8Array(1024 * 1024 + 1),
+    }),
+    413,
+  );
 
-  // Voice daily overall limit and 413 payload guard.
-  const voiceHeaders = { "x-pin": TEST_PIN, "x-session-id": "voice-limit" };
-  for (let index = 0; index < 3; index += 1) {
-    assert.equal(await status("/api/voice", { method: "POST", headers: voiceHeaders, body: new Uint8Array() }), 400);
-  }
-  const big = new Uint8Array(5 * 1024 * 1024 + 10);
-  assert.equal(await status("/api/voice", { method: "POST", headers: voiceHeaders, body: big }), 413);
-  assert.equal(await status("/api/voice", { method: "POST", headers: voiceHeaders, body: new Uint8Array() }), 429);
-
-  // Rotating session IDs still hits the overall wrong-PIN slowdown.
-  for (let index = 0; index < 9; index += 1) {
+  // Per-session minute limit: 6 allow requests through (empty body reaches 400), 7th is 429.
+  const sessionHeaders = { "x-session-id": "minute-session", "x-forwarded-for": "198.51.100.10" };
+  for (let index = 0; index < 6; index += 1) {
     assert.equal(
-      await status("/api/ledger", { headers: { "x-pin": "000000", "x-session-id": `rotate-${index}` } }),
-      401,
+      await status("/api/voice", { method: "POST", headers: sessionHeaders, body: new Uint8Array() }),
+      400,
     );
   }
-  const started = performance.now();
-  const delayedStatus = await status("/api/ledger", {
-    headers: { "x-pin": "000000", "x-session-id": "rotate-last" },
+  const sessionLimited = await request("/api/voice", {
+    method: "POST",
+    headers: sessionHeaders,
+    body: new Uint8Array(),
   });
-  const elapsed = performance.now() - started;
-  assert.equal(delayedStatus, 401);
-  assert.ok(elapsed >= 150, `overall wrong-PIN delay was only ${Math.round(elapsed)}ms`);
+  assert.equal(sessionLimited.status, 429);
+  assert.equal(sessionLimited.body.message, "Too many requests. Wait a minute.");
 
-  // The right PIN is not locked out by the overall delay when a fresh session is used.
-  assert.equal(await status("/api/ledger", { headers: { "x-pin": TEST_PIN, "x-session-id": "judge-ok" } }), 200);
+  // Per-IP minute limit (20) even when the session ID changes each time.
+  // Uses the first address in x-forwarded-for as the client IP.
+  for (let index = 0; index < 20; index += 1) {
+    assert.equal(
+      await status("/api/voice", {
+        method: "POST",
+        headers: { "x-session-id": `ip-minute-${index}`, "x-forwarded-for": `198.51.100.20, 10.0.0.${index}` },
+        body: new Uint8Array(),
+      }),
+      400,
+    );
+  }
+  const ipLimited = await request("/api/voice", {
+    method: "POST",
+    headers: { "x-session-id": "ip-minute-20", "x-forwarded-for": "198.51.100.20, 10.0.0.99" },
+    body: new Uint8Array(),
+  });
+  assert.equal(ipLimited.status, 429);
+  assert.equal(ipLimited.body.message, "Too many requests. Wait a minute.");
+
+  // Total daily limit applies even when session ID and client IP both change.
+  // SARVAM_API_KEY is empty, so valid uploads stop with 500 missing_key and make no real API calls.
+  for (let index = 0; index < DAILY_LIMIT; index += 1) {
+    const valid = await request("/api/voice", {
+      method: "POST",
+      headers: { "x-session-id": `daily-${index}`, "x-forwarded-for": `203.0.113.${10 + index}` },
+      body: new Uint8Array([1]),
+    });
+    assert.equal(valid.status, 500, `valid request ${index} should pass the daily count`);
+    assert.equal(valid.body.error, "missing_key");
+  }
+  const dailyLimited = await request("/api/voice", {
+    method: "POST",
+    headers: { "x-session-id": "daily-new-session", "x-forwarded-for": "203.0.113.99" },
+    body: new Uint8Array([1]),
+  });
+  assert.equal(dailyLimited.status, 429);
+  assert.equal(
+    dailyLimited.body.message,
+    "The demo has reached today's voice limit. Please watch the demo video or try again tomorrow.",
+  );
+
+  // Validation still runs before the daily limit check.
+  assert.equal(
+    await status("/api/voice", {
+      method: "POST",
+      headers: { "x-session-id": "after-daily-empty", "x-forwarded-for": "203.0.113.100" },
+      body: new Uint8Array(),
+    }),
+    400,
+  );
 } finally {
   child.kill();
   await new Promise((resolve) => setTimeout(resolve, 300));

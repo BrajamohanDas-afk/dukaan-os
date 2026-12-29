@@ -1,4 +1,3 @@
-import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve, sep } from "node:path";
@@ -8,7 +7,7 @@ import { isResponseLanguage } from "./voice.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dirname, "..", "public");
 const PORT = Number(process.env.PORT ?? "3000");
-const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 1024 * 1024;
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -36,83 +35,84 @@ function sendJson(res: ServerResponse, data: unknown, status: number): void {
 const db = openDb(DB_PATH);
 seedIfEmpty(db);
 const API_KEY = process.env.SARVAM_API_KEY ?? "";
-const PIN = (process.env.DUKAAN_PIN ?? "").trim();
-if (PIN.length < 6) {
-  console.error("DUKAAN_PIN must be set to at least 6 characters. Refusing to start.");
-  process.exit(1);
-}
 
-// shortcut: limits are keyed by the browser's x-session-id (client-controlled,
-// resets in a new tab), not accounts; use real auth before exposing real shop data.
-// In-memory buckets reset on restart and aren't shared across instances.
-const AUTH_WINDOW_MS = 60_000;
-const AUTH_MAX_FAILURES = 10;
+// In-memory demo limits: client-supplied sessions and forwarded IPs can be
+// faked, so the total daily cap applies across all sessions and IPs.
 const VOICE_WINDOW_MS = 60_000;
-const VOICE_MAX_REQUESTS = 20;
-const GLOBAL_FAILURE_WINDOW_MS = 5 * 60_000;
-const GLOBAL_FAILURE_THRESHOLD = 10;
-const GLOBAL_AUTH_DELAY_MS = 200;
-const DAILY_VOICE_LIMIT = Number(process.env.DUKAAN_DAILY_VOICE_LIMIT ?? "300");
+const SESSION_MINUTE_LIMIT = 6;
+const SESSION_DAILY_LIMIT = 40;
+const IP_MINUTE_LIMIT = 20;
+const IP_DAILY_LIMIT = 100;
+const DAILY_VOICE_LIMIT = Number(process.env.DUKAAN_DAILY_VOICE_LIMIT ?? "200");
 if (!Number.isInteger(DAILY_VOICE_LIMIT) || DAILY_VOICE_LIMIT <= 0) {
   console.error("DUKAAN_DAILY_VOICE_LIMIT must be a positive whole number. Refusing to start.");
   process.exit(1);
 }
-const wrongPinTimes: number[] = [];
 let voiceDayKey = "";
 let dailyVoiceCount = 0;
-const buckets = new Map<string, { count: number; resetAt: number }>();
+const minuteBuckets = new Map<string, { count: number; resetAt: number }>();
+const sessionDailyCounts = new Map<string, number>();
+const ipDailyCounts = new Map<string, number>();
 
-function pruneWrongPinTimes(now: number): void {
-  while (wrongPinTimes.length > 0 && now - wrongPinTimes[0]! >= GLOBAL_FAILURE_WINDOW_MS) wrongPinTimes.shift();
-}
-
-function globalAuthDelayMs(now: number): number {
-  pruneWrongPinTimes(now);
-  if (wrongPinTimes.length < GLOBAL_FAILURE_THRESHOLD) return 0;
-  const overflow = wrongPinTimes.length - GLOBAL_FAILURE_THRESHOLD + 1;
-  return Math.min(5, overflow) * GLOBAL_AUTH_DELAY_MS;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 function activeBucket(key: string): { count: number; resetAt: number } | undefined {
-  const bucket = buckets.get(key);
+  const bucket = minuteBuckets.get(key);
   if (bucket === undefined) return undefined;
   if (Date.now() >= bucket.resetAt) {
-    buckets.delete(key);
+    minuteBuckets.delete(key);
     return undefined;
   }
   return bucket;
 }
+
 function rateLimited(key: string, limit: number, windowMs: number): boolean {
   const now = Date.now();
-  for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
+  for (const [k, b] of minuteBuckets) if (now >= b.resetAt) minuteBuckets.delete(k);
   const bucket = activeBucket(key);
   if (bucket === undefined) {
-    buckets.set(key, { count: 1, resetAt: now + windowMs });
+    minuteBuckets.set(key, { count: 1, resetAt: now + windowMs });
     return false;
   }
   bucket.count += 1;
   return bucket.count > limit;
 }
-function authLocked(key: string): boolean {
-  const bucket = activeBucket(key);
-  return bucket !== undefined && bucket.count >= AUTH_MAX_FAILURES;
+
+function clientIp(req: IncomingMessage): string {
+  const header = req.headers["x-forwarded-for"];
+  const raw = Array.isArray(header) ? header[0] : header;
+  const first = typeof raw === "string" ? raw.split(",")[0]?.trim() ?? "" : "";
+  return first !== "" ? first : req.socket.remoteAddress ?? "unknown";
 }
-function clientKey(req: IncomingMessage): string {
+
+function clientSession(req: IncomingMessage, ip: string): string {
   const rawSession = req.headers["x-session-id"];
   if (typeof rawSession === "string") {
     const sessionId = rawSession.trim().slice(0, 64);
-    if (sessionId !== "") return `s:${sessionId}`;
+    if (sessionId !== "") return sessionId;
   }
-  return `ip:${req.socket.remoteAddress ?? "unknown"}`;
+  return `ip:${ip}`;
 }
-function pinMatches(supplied: string | string[] | undefined): boolean {
-  if (typeof supplied !== "string") return false;
-  const given = Buffer.from(supplied);
-  const expected = Buffer.from(PIN);
-  return given.length === expected.length && timingSafeEqual(given, expected);
+
+function reserveDailyVoice(sessionId: string, ip: string): "ok" | "limited" {
+  const todayIst = istDayKey();
+  if (voiceDayKey !== todayIst) {
+    voiceDayKey = todayIst;
+    dailyVoiceCount = 0;
+    sessionDailyCounts.clear();
+    ipDailyCounts.clear();
+  }
+  const sessionCount = sessionDailyCounts.get(sessionId) ?? 0;
+  const ipCount = ipDailyCounts.get(ip) ?? 0;
+  if (
+    sessionCount >= SESSION_DAILY_LIMIT ||
+    ipCount >= IP_DAILY_LIMIT ||
+    dailyVoiceCount >= DAILY_VOICE_LIMIT
+  ) {
+    return "limited";
+  }
+  sessionDailyCounts.set(sessionId, sessionCount + 1);
+  ipDailyCounts.set(ip, ipCount + 1);
+  dailyVoiceCount += 1;
+  return "ok";
 }
 
 async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -140,57 +140,23 @@ const server = createServer(async (req, res) => {
     sendJson(res, { ok: true }, 200);
     return;
   }
-  if (url.pathname === "/api/ledger" || (req.method === "POST" && url.pathname === "/api/voice")) {
-    const who = clientKey(req);
-    const authKey = `auth:${who}`;
-    const suppliedPinOk = pinMatches(req.headers["x-pin"]);
-    if (!suppliedPinOk) {
-      // Overall slowdown for wrong guesses after a threshold, independent of
-      // the caller-chosen session id. A correct PIN is never globally locked.
-      const delayMs = globalAuthDelayMs(Date.now());
-      if (delayMs > 0) await sleep(delayMs);
-      wrongPinTimes.push(Date.now());
-    }
-    // Check the per-session lockout before the PIN so a correct guess in a
-    // locked session does not bypass it.
-    if (authLocked(authKey)) {
-      sendJson(res, { error: "rate_limited", message: "Too many wrong PIN attempts. Wait a minute." }, 429);
-      return;
-    }
-    if (!suppliedPinOk) {
-      if (rateLimited(authKey, AUTH_MAX_FAILURES, AUTH_WINDOW_MS)) {
-        sendJson(res, { error: "rate_limited", message: "Too many wrong PIN attempts. Wait a minute." }, 429);
-      } else {
-        sendJson(res, { error: "unauthorized" }, 401);
-      }
-      return;
-    }
-    if (url.pathname === "/api/ledger") {
-      sendJson(res, ledgerSnapshot(db), 200);
-      return;
-    }
-    if (rateLimited(`voice:${who}`, VOICE_MAX_REQUESTS, VOICE_WINDOW_MS)) {
-      sendJson(res, { error: "rate_limited", message: "Too many voice requests. Wait a minute." }, 429);
-      return;
-    }
-    const todayIst = istDayKey();
-    if (voiceDayKey !== todayIst) {
-      voiceDayKey = todayIst;
-      dailyVoiceCount = 0;
-    }
-    if (dailyVoiceCount >= DAILY_VOICE_LIMIT) {
-      sendJson(res, { error: "rate_limited", message: "Daily voice limit reached. Try again tomorrow." }, 429);
-      return;
-    }
-    dailyVoiceCount += 1;
-    if (API_KEY === "") {
-      sendJson(res, { error: "missing_key", message: "SARVAM_API_KEY is not set" }, 500);
+  if (url.pathname === "/api/ledger") {
+    sendJson(res, ledgerSnapshot(db), 200);
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/voice") {
+    const ip = clientIp(req);
+    const sessionId = clientSession(req, ip);
+    const sessionLimited = rateLimited(`session-minute:${sessionId}`, SESSION_MINUTE_LIMIT, VOICE_WINDOW_MS);
+    const ipLimited = rateLimited(`ip-minute:${ip}`, IP_MINUTE_LIMIT, VOICE_WINDOW_MS);
+    if (sessionLimited || ipLimited) {
+      sendJson(res, { error: "rate_limited", message: "Too many requests. Wait a minute." }, 429);
       return;
     }
     try {
       const declaredLength = Number(req.headers["content-length"] ?? "0");
       if (Number.isFinite(declaredLength) && declaredLength > MAX_AUDIO_BYTES) {
-        sendJson(res, { error: "too_large", message: "Recording is too large. Keep it under 5 MB." }, 413);
+        sendJson(res, { error: "too_large", message: "Recording is too large. Keep it under 1 MB." }, 413);
         return;
       }
       const audio = await readBody(req, MAX_AUDIO_BYTES);
@@ -198,10 +164,23 @@ const server = createServer(async (req, res) => {
         sendJson(res, { error: "empty_audio" }, 400);
         return;
       }
+      if (reserveDailyVoice(sessionId, ip) !== "ok") {
+        sendJson(
+          res,
+          {
+            error: "rate_limited",
+            message: "The demo has reached today's voice limit. Please watch the demo video or try again tomorrow.",
+          },
+          429,
+        );
+        return;
+      }
+      if (API_KEY === "") {
+        sendJson(res, { error: "missing_key", message: "SARVAM_API_KEY is not set" }, 500);
+        return;
+      }
       const rawLanguage = url.searchParams.get("language")?.trim() ?? "";
       const language = isResponseLanguage(rawLanguage) ? rawLanguage : null;
-      const rawSession = req.headers["x-session-id"];
-      const sessionId = typeof rawSession === "string" && rawSession.trim() !== "" ? rawSession.trim().slice(0, 64) : `ip:${who}`;
       const rawRecording = req.headers["x-recording-id"];
       const recordingId =
         typeof rawRecording === "string" && rawRecording.trim() !== "" ? rawRecording.trim().slice(0, 128) : null;
@@ -209,7 +188,7 @@ const server = createServer(async (req, res) => {
       sendJson(res, result, 200);
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("body exceeds")) {
-        sendJson(res, { error: "too_large", message: "Recording is too large. Keep it under 5 MB." }, 413);
+        sendJson(res, { error: "too_large", message: "Recording is too large. Keep it under 1 MB." }, 413);
         return;
       }
       console.error("voice_failed", error);

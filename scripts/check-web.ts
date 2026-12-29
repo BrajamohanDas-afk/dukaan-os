@@ -50,25 +50,34 @@ console.log("Item 8 README and workflow match ok");
 
 const appText = readFileSync(new URL("../public/app.html", import.meta.url), "utf8");
 const indexText = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
-for (const [name, text] of [
-  ["public/app.html", appText],
-  ["public/index.html", indexText],
-  ["README.md", readmeText],
-] as const) {
-  assert.ok(!/hosted demo/i.test(text), `${name} must not mention Hosted demo`);
-  assert.ok(text.includes("data/dukaan.db"), `${name} must say data is saved in data/dukaan.db`);
-}
+assert.ok(
+  appText.includes("Hackathon demo") &&
+    appText.includes("shared sample data") &&
+    appText.includes("don't enter real customer details"),
+  "public/app.html must show the open demo note",
+);
+assert.ok(!appText.includes("pin-button") && !appText.includes("Enter PIN"), "public/app.html must have no PIN prompt");
+assert.ok(indexText.includes("This is an open demo with one shared sample shop."), "FAQ must describe the open shared shop");
+assert.ok(indexText.includes("Vercel") && indexText.includes("Render"), "landing FAQ must describe Vercel and Render hosting");
+assert.ok(!/runs locally|local Node server|saves its data in data\/dukaan\.db/i.test(indexText), "landing must not claim local hosting");
+assert.ok(readmeText.includes("There is no login"), "README must describe the open demo");
+assert.ok(!readmeText.includes("DUKAAN_PIN"), "README must not mention DUKAAN_PIN");
+assert.ok(readmeText.includes("not by a 10-second window"), "README must explain recording-ID duplicate matching");
 assert.ok(
   readmeText.includes("render.yaml") && readmeText.includes("vercel.json"),
-  "README must describe optional deploy config",
+  "README must describe deploy config",
 );
-console.log("Item 9 local data notes ok");
+console.log("Item 9 hosted demo notes ok");
 
 // New task item 6: the translated text the server actually spoke is shown on /app.
 const voiceSource = readFileSync(new URL("../public/scripts/voice-console.js", import.meta.url), "utf8");
 assert.ok(appText.includes('id="spoken-text"'), "public/app.html must have a spoken-text element");
 assert.ok(voiceSource.includes("data.spoken_text"), "voice-console.js must read spoken_text from the reply");
 assert.ok(voiceSource.includes('byId("spoken-text")'), "voice-console.js must wire the spoken-text element");
+assert.ok(voiceSource.includes("const MAX_RECORD_MS = 20000;"), "voice-console.js must cap recordings at 20 seconds");
+assert.ok(voiceSource.includes("Keep it under 1 MB."), "voice-console.js must show the 1 MB message");
+assert.ok(!voiceSource.includes("x-pin") && !voiceSource.includes("promptForPin"), "voice-console.js must not mention PIN auth");
+assert.ok(16000 * 2 * 20 + 44 < 1024 * 1024, "a 20-second 16 kHz mono WAV must fit in 1 MB");
 console.log("New item 6 web spoken text ok");
 
 // New task item 8: overpaid customer balance is shown as an advance, never a negative pending amount.

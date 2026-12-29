@@ -8,7 +8,9 @@ Built for the **Sarvam Year-End Hackathon 2026**, **Open Initiative** track.
 
 **Live:** [dukaan-os-dun.vercel.app](https://dukaan-os-dun.vercel.app) · [Open the voice khata workspace](https://dukaan-os-dun.vercel.app/app) · [Render API health](https://dukaan-os.onrender.com/api/health)
 
-The live workspace asks for the shop PIN (`DUKAAN_PIN`).
+This is an open demo built for the Sarvam Year-End Hackathon 2026. There is no login. Open the link and try it with the sample data. Everyone shares the same sample shop, so please don't enter real customer details. The data resets when the free server restarts, and the first load can take about a minute. Voice use is limited to protect the API credits.
+
+**Demo video:** ask me for the link.
 
 ## Features
 
@@ -25,7 +27,7 @@ The live workspace asks for the shop PIN (`DUKAAN_PIN`).
 - **Customer-name guard**: sentence-like or catalog-item customer strings are rejected, and the same customer matches across scripts (Devanagari, Tamil, Telugu, Bengali, Kannada, Malayalam, Gujarati, Odia, Gurmukhi, Latin).
 - **Daily summary**: today's entries, udhaar added and cash received.
 - **Multilingual confirmations (11 response languages)**: the detected transcript language selects the translation and voice-output language (Hindi, English, Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia), with an English fallback.
-- **Decisions-API intent gate and idempotency**: chatter is skipped, summary requests are answered directly, other intents go to chat tool calling, and duplicate write utterances within 10 seconds are suppressed.
+- **Decisions-API intent gate and idempotency**: chatter is skipped, summary requests are answered directly, other intents go to chat tool calling, and duplicate submissions are matched by recording ID, not by a 10-second window.
 
 ## Stack
 
@@ -98,7 +100,7 @@ Seeded catalog: Flour (kg), Oil (litre), Sugar (kg), Tea (pack), Dal (kg), Rice 
 
 ```bash
 npm install
-cp .env.example .env     # set SARVAM_API_KEY, a 6+ character DUKAAN_PIN (required), optional DUKAAN_DAILY_VOICE_LIMIT
+cp .env.example .env     # set SARVAM_API_KEY, optional DUKAAN_DAILY_VOICE_LIMIT
 npm run dev              # http://localhost:3000 (landing and /app workspace)
 npm run check            # database + ledger + agent + server assertions
 npm run eval             # 40-case synthetic-voice evaluation
@@ -123,7 +125,7 @@ A fresh database file is seeded only with the six catalog items. `npm run seed:d
 - **Frontend (Vercel):** `https://dukaan-os-dun.vercel.app` serves the static `public/` pages from Vercel's CDN.
 - **Backend (Render):** `https://dukaan-os.onrender.com` runs `src/server.ts` with SQLite in Singapore (`render.yaml`), health check `/api/health`.
 - **API proxy:** `vercel.json` rewrites `/api/*` to the Render backend, so `/app` and the voice console work from the Vercel URL.
-- **Required Render env:** `SARVAM_API_KEY`, `DUKAAN_PIN` (6+ chars); optional `DUKAAN_DAILY_VOICE_LIMIT` (default 300).
+- **Required Render env:** `SARVAM_API_KEY`; optional `DUKAAN_DAILY_VOICE_LIMIT` (default 200).
 - **Free plan note:** Render free sleeps after 15 minutes idle and resets `data/dukaan.db` on restart/redeploy/spin-down, so the hosted workspace reseeds demo data. Local runs or a paid persistent disk keep real ledger data.
 
 Screenshots from the final build:
@@ -189,7 +191,7 @@ Audio is synthetic speech from the same text-to-speech helper, not recorded shop
 - **Synthetic-voice evaluation**: input audio is clean text-to-speech output, so accuracy and latency do not capture microphone noise, accents or real shop acoustics.
 - **Single shop**: one SQLite ledger file, one language-independent catalog; no shops, staff or roles.
 - **Deployment**: live at `https://dukaan-os-dun.vercel.app` (Vercel static frontend) with API on `https://dukaan-os.onrender.com` (Render free web service, configured in `render.yaml` and proxied by `vercel.json`). Data is saved in `data/dukaan.db` (override with `DUKAAN_DB_PATH`); on Render free the filesystem is ephemeral and resets on restart/spin-down, and there is no sync or multi-device backup.
-- **Single shared PIN**: the server protects `/api/ledger` and `/api/voice` with one shop PIN (`DUKAAN_PIN`), not individual user accounts or roles; an overall daily voice cap is set by `DUKAAN_DAILY_VOICE_LIMIT`.
+- **No login (open demo)**: there is no authentication, so anyone with the link shares the same sample shop and can read and write it. It is not ready for real shop data. Voice requests are limited in memory to protect Sarvam API credits: 6 per minute and 40 per day per session, 20 per minute and 100 per day per client IP (using the first `x-forwarded-for` address), and 200 per day across everyone by default (`DUKAAN_DAILY_VOICE_LIMIT` can change the total). Uploads are capped at 1 MB and recordings at 20 seconds; limits reset on restart.
 - **Network failures**: Sarvam calls time out; speech-to-text and intent retry once, and voice output failure returns HTTP 200 with the text and `audio_failed: true` instead of failing the write. Chat errors still return HTTP 500 with a plain message logged on the server; there is no offline queue.
 - **Bookkeeping aid**: balances are a memory aid for the shopkeeper, not accounting or tax advice.
 - **Test tooling**: assertion scripts `scripts/check.ts`, `scripts/check-agent.ts`, `scripts/check-server.ts`, `scripts/check-web.ts` (run by `npm run check`), plus the eval script.
@@ -240,7 +242,7 @@ public/styles/       tokens.css, site.css, app.css; public/scripts/ workspace an
 public/fonts/        self-hosted woff2 files and OFL license texts
 scripts/check.ts     database + ledger self-check
 scripts/eval.ts      40-case synthetic-voice evaluation
-scripts/check-server.ts  PIN, limits and error checks against a spawned server
+scripts/check-server.ts  voice limits, upload guards and error checks against a spawned server
 scripts/seed-demo.ts demo khata data for the workspace (clears existing rows)
 scripts/smoke.ts     live end-to-end probe
 docs/DECISIONS.md    architecture decisions
